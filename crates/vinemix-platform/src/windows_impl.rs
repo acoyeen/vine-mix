@@ -248,9 +248,6 @@ pub struct EngineInstance {
     handles: Vec<HANDLE>,
 }
 
-// SAFETY: mutex handles are process-wide kernel references.
-unsafe impl Send for EngineInstance {}
-
 impl EngineInstance {
     pub fn acquire(identity: &str) -> Result<Self, String> {
         let mut instance = Self { handles: Vec::new() };

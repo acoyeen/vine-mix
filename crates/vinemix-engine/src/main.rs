@@ -116,6 +116,7 @@ fn run() -> Result<ExitCode, String> {
     }
     let _instance = vinemix_platform::EngineInstance::acquire(&vinemix_platform::user_scope()?)?;
     let engine = Engine::new(settings).map_err(|e| e.to_string())?;
+    engine.install_panic_reporter();
     let _registration = ConsoleRegistration::new(&engine);
     engine.start().map_err(|e| e.to_string())?;
     let served = vinemix_engine::control::run(&engine);

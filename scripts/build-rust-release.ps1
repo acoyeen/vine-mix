@@ -322,6 +322,23 @@ $receipt = [ordered]@{
 $receiptPath = Join-Path $output ('VineMix-' + $version + '-build-receipt.json')
 Write-Utf8 $receiptPath (($receipt | ConvertTo-Json -Depth 8) + "`n")
 
+# The local package activator verifies this Installed-mode record before
+# replacing either executable. It stays in the private stage.
+$activationRecord = [ordered]@{
+    version = $version
+    numericVersion = $numeric
+    buildMode = 'Installed'
+    published = $false
+    packageDirectory = $payload
+    sourceIdentity = $receipt.source
+    files = @(foreach ($entry in $receipt.outputs) {
+        if ($entry.path.StartsWith('payload/')) {
+            [ordered]@{ path = $entry.path.Substring(8); size = $entry.size; sha256 = $entry.sha256 }
+        }
+    })
+}
+Write-Utf8 ($payload + '.build.json') (($activationRecord | ConvertTo-Json -Depth 8) + "`n")
+
 foreach ($file in $packages) {
     Write-Utf8 ($file.FullName + '.sha256') ((Hash $file.FullName) + '  ' + $file.Name + "`n")
     Write-Host ($file.Name + '  ' + (Hash $file.FullName))

@@ -158,23 +158,21 @@ impl EngineLink {
     /// Waits `duration`, returning false as soon as the link is stopping. One
     /// timer wake-up per wait instead of one every 10 ms.
     fn sleep(&self, duration: Duration) -> bool {
-        self.wait(duration, false)
+        self.wait(duration, None)
     }
 
-    /// Like [`sleep`](Self::sleep), but also ends early on [`wake`](Self::wake).
-    fn idle(&self, duration: Duration) -> bool {
-        self.wait(duration, true)
+    fn wake_generation(&self) -> u64 {
+        *lock(&self.wake.0)
     }
 
-    fn wait(&self, duration: Duration, until_woken: bool) -> bool {
+    fn wait(&self, duration: Duration, seen: Option<u64>) -> bool {
         let deadline = Instant::now() + duration;
         let mut wakes = lock(&self.wake.0);
-        let seen = *wakes;
         loop {
             if self.is_stopping() {
                 return false;
             }
-            if until_woken && *wakes != seen {
+            if seen.is_some_and(|generation| generation != *wakes) {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -210,6 +208,7 @@ impl EngineLink {
                     continue;
                 }
             }
+            let generation = self.wake_generation();
             let began = Instant::now();
             let mut stalled_wait = false;
             {
@@ -243,7 +242,7 @@ impl EngineLink {
             let remaining = Duration::from_millis(interval).saturating_sub(elapsed).max(Duration::from_millis(1));
             // Hidden, this is a one-second wait that the window can end at
             // once by showing itself or queueing an edit.
-            if !self.idle(remaining) {
+            if !self.wait(remaining, Some(generation)) {
                 break;
             }
         }
@@ -942,13 +941,14 @@ mod wait_tests {
     #[test]
     fn idle_ends_at_once_when_woken_and_sleep_does_not() {
         let link = link();
+        let generation = link.wake_generation();
         let waker = Arc::clone(&link);
         let started = Instant::now();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             waker.wake();
         });
-        assert!(link.idle(Duration::from_secs(30)), "woken, not stopping");
+        assert!(link.wait(Duration::from_secs(30), Some(generation)), "woken, not stopping");
         let woke_after = started.elapsed();
         assert!(woke_after >= Duration::from_millis(100) && woke_after < Duration::from_secs(5), "{woke_after:?}");
         thread.join().unwrap();
@@ -974,7 +974,7 @@ mod wait_tests {
                 std::thread::sleep(Duration::from_millis(100));
                 stopper.set_stopping();
             });
-            assert!(!link.wait(Duration::from_secs(30), until_woken), "a stopping link reports it");
+            assert!(!link.wait(Duration::from_secs(30), until_woken.then(|| link.wake_generation())), "a stopping link reports it");
             assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
             thread.join().unwrap();
             assert!(!link.sleep(Duration::from_secs(30)), "later waits return immediately");
@@ -982,10 +982,20 @@ mod wait_tests {
     }
 
     #[test]
+    fn wake_before_wait_is_remembered() {
+        let link = link();
+        let generation = link.wake_generation();
+        link.wake();
+        let started = Instant::now();
+        assert!(link.wait(Duration::from_secs(5), Some(generation)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn an_undisturbed_wait_lasts_its_duration() {
         let link = link();
         let started = Instant::now();
-        assert!(link.idle(Duration::from_millis(250)));
+        assert!(link.wait(Duration::from_millis(250), Some(link.wake_generation())));
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(250) && elapsed < Duration::from_secs(3), "{elapsed:?}");
     }

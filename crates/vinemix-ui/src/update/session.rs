@@ -50,6 +50,8 @@ fn ask_yes_no(title: &str, text: &str) -> bool {
 /// exit because an update or its recovery owns the session.
 pub fn handle_pending_updates() -> Result<bool, String> {
     use crate::platform::{message_box, MessageKind};
+    // Development instances never install updates or recover the personal installation.
+    if vinemix_platform::checked_development_instance()?.is_some() { return Ok(false); }
     if super::windows::update_in_progress()? {
         message_box("VineMix update", "VineMix is finishing an update. It will reopen when the update is ready.", MessageKind::Information);
         return Ok(true);

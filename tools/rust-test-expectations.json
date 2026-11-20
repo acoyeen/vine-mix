@@ -18,8 +18,8 @@
     "vinemix-dsp/test/retarget_parity": { "minimumPassed": 3 },
     "vinemix-dsp/test/voice_color": { "minimumPassed": 17, "ignored": ["voice_color_cost", "voice_color_render"] },
     "vinemix-engine/bin/vinemix-engine": { "minimumPassed": 0 },
-    "vinemix-engine/lib/vinemix_engine": { "minimumPassed": 12 },
-    "vinemix-engine/test/control_pipe": { "minimumPassed": 5 },
+    "vinemix-engine/lib/vinemix_engine": { "minimumPassed": 14 },
+    "vinemix-engine/test/control_pipe": { "minimumPassed": 6 },
     "vinemix-engine/test/display_interest": { "minimumPassed": 2 },
     "vinemix-engine/test/edit_cost": { "minimumPassed": 1 },
     "vinemix-engine/test/engine_lifecycle": { "minimumPassed": 3 },
@@ -40,7 +40,7 @@
     "vinemix-setup-helper/bin/vinemix-setup-helper": { "minimumPassed": 1 },
     "vinemix-ui/bin/vinemix": { "minimumPassed": 0 },
     "vinemix-ui/lib/vinemix_ui": {
-      "minimumPassed": 140,
+      "minimumPassed": 141,
       "ignored": [
         "platform::clipboard::copy_round_trips_in_a_private_window_station",
         "protocol::cache_tests::snapshot_poll_cost",

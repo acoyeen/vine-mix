@@ -1,9 +1,10 @@
 //! The notification-area icon (`TrayBranding`, `App` tray menu): double-click
 //! opens the window; the menu offers Open VineMix, Windows sound settings
-//! and Quit VineMix. Runs on its own thread with a message-only window.
+//! and Quit VineMix. Runs on its own thread with a hidden top-level window.
 
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::cell::OnceCell;
+use std::sync::Arc;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -11,7 +12,7 @@ use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TI
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, GetSystemMetrics, LookupIconIdFromDirectoryEx, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, HWND_MESSAGE, IMAGE_FLAGS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, IMAGE_FLAGS, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG,
     SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
     WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
@@ -30,13 +31,17 @@ struct Shared {
     icon: isize,
 }
 
-static SHARED: OnceLock<Shared> = OnceLock::new();
+thread_local! {
+    static SHARED: OnceCell<Shared> = const { OnceCell::new() };
+}
 
 fn send(command: Command) {
-    if let Some(shared) = SHARED.get() {
-        let _ = shared.sender.send(command);
-        (shared.repaint)();
-    }
+    SHARED.with(|cell| {
+        if let Some(shared) = cell.get() {
+            let _ = shared.sender.send(command);
+            (shared.repaint)();
+        }
+    });
 }
 
 fn add_icon(window: HWND, icon: HICON) {
@@ -93,7 +98,6 @@ fn show_menu(window: HWND) {
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let shared = SHARED.get();
     if message == CALLBACK {
         match (lparam.0 & 0xFFFF) as u32 {
             WM_LBUTTONDBLCLK => send(Command::Show),
@@ -102,12 +106,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         return LRESULT(0);
     }
-    if let Some(shared) = shared {
-        if message == shared.taskbar_created && shared.taskbar_created != 0 {
-            add_icon(window, HICON(shared.icon as *mut _));
-            return LRESULT(0);
-        }
-    }
+    let restored = SHARED.with(|cell| {
+        cell.get().is_some_and(|shared| {
+            if message == shared.taskbar_created && message != 0 {
+                add_icon(window, HICON(shared.icon as *mut _));
+                true
+            } else {
+                false
+            }
+        })
+    });
+    if restored { return LRESULT(0); }
     match message {
         WM_CLOSE => {
             remove_icon(window);
@@ -143,24 +152,21 @@ fn load_icon() -> HICON {
 /// A running tray icon; dropping it removes the icon.
 #[derive(Debug)]
 pub struct Tray {
-    window: Arc<std::sync::Mutex<isize>>,
+    window: isize,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Tray {
     pub fn start(sender: Sender<Command>, repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let window = Arc::new(std::sync::Mutex::new(0isize));
-        let slot = Arc::clone(&window);
+        let (ready, window) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("VineMix tray".into())
             .spawn(move || {
                 let class = wide("VineMix.Tray");
                 let created = wide("TaskbarCreated");
-                // SAFETY: registers and creates a message-only window on this thread.
+                // SAFETY: registers and creates a hidden top-level window on this thread.
                 unsafe {
                     let taskbar_created = RegisterWindowMessageW(PCWSTR(created.as_ptr()));
-                    let icon = load_icon();
-                    let _ = SHARED.set(Shared { sender, repaint, taskbar_created, icon: icon.0 as isize });
                     let wc = WNDCLASSW { lpfnWndProc: Some(procedure), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
                     RegisterClassW(&wc);
                     let Ok(hwnd) = CreateWindowExW(
@@ -172,17 +178,19 @@ impl Tray {
                         0,
                         0,
                         0,
-                        Some(HWND_MESSAGE),
+                        None,
                         None,
                         None,
                         None,
                     ) else {
                         return;
                     };
-                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = hwnd.0 as isize;
+                    let icon = load_icon();
+                    SHARED.with(|cell| { let _ = cell.set(Shared { sender, repaint, taskbar_created, icon: icon.0 as isize }); });
+                    let _ = ready.send(hwnd.0 as isize);
                     add_icon(hwnd, icon);
                     let mut message = MSG::default();
-                    while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
                     }
@@ -192,13 +200,13 @@ impl Tray {
                 }
             })
             .ok();
-        Self { window, thread }
+        Self { window: window.recv().unwrap_or(0), thread }
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        let handle = *self.window.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let handle = self.window;
         if handle != 0 {
             // SAFETY: posting to our own window.
             unsafe {

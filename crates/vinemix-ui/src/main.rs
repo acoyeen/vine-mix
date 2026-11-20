@@ -199,16 +199,13 @@ fn main() -> ExitCode {
     }
     let (sender, receiver) = std::sync::mpsc::channel::<Command>();
     let _tray = (!options.preview).then(|| tray::Tray::start(sender.clone(), Arc::clone(&repaint)));
-    for event in show_events {
-        let sender = sender.clone();
-        let repaint = Arc::clone(&repaint);
-        std::thread::spawn(move || loop {
-            if event.wait(std::time::Duration::from_secs(3600)) {
-                let _ = sender.send(Command::Show);
-                repaint();
-            }
-        });
-    }
+    let show_sender = sender.clone();
+    let show_repaint = Arc::clone(&repaint);
+    let show_listener = NamedEvent::listen(show_events, move || {
+        if show_sender.send(Command::Show).is_err() { return false; }
+        show_repaint();
+        true
+    });
     // The local activation scripts recognise a ready workspace by this exact
     // title together with the window class winit registers ("Window Class");
     // see `WorkspaceFramework` in scripts/assert-desktop-data-context.ps1.
@@ -247,6 +244,8 @@ fn main() -> ExitCode {
             Ok(Box::new(App::new(cc, start_link, receiver, sender, startup)))
         }),
     );
+    drop(show_listener);
+    drop(_tray);
     drop(ownership);
     match result {
         Ok(()) => code(exit_code.load(Ordering::Acquire)),

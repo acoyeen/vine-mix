@@ -165,3 +165,24 @@ fn stopping_the_engine_ends_a_connection_that_is_waiting() {
     });
     assert!(started.elapsed() < SLACK, "shutdown did not wait for the idle limit: {:?}", started.elapsed());
 }
+
+#[test]
+fn pipelined_partial_line_gets_its_own_deadline() {
+    server("pipeline").serve(|pipe| {
+        let mut file = connect(pipe, SLACK).unwrap();
+        file.write_all(&SNAPSHOT[..1]).unwrap();
+        std::thread::sleep(LIMITS.request * 3 / 5);
+        let mut batch = SNAPSHOT[1..].to_vec();
+        batch.push(SNAPSHOT[0]);
+        file.write_all(&batch).unwrap();
+        let mut reader = BufReader::new(file.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\":true"));
+        std::thread::sleep(LIMITS.request * 3 / 5);
+        file.write_all(&SNAPSHOT[1..]).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"ok\":true"));
+    });
+}

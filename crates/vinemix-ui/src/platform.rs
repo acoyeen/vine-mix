@@ -20,7 +20,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenProcess,
-    QueryFullProcessImageNameW, ReleaseMutex, SetEvent, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+    QueryFullProcessImageNameW, ReleaseMutex, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
     EVENT_MODIFY_STATE, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE, STARTUPINFOW,
 };
@@ -330,6 +330,8 @@ pub fn relaunch_from_shell(executable: &Path, arguments: &[String], working_dire
 #[derive(Debug, Default)]
 pub struct SessionOwnership {
     locks: Vec<OwnedHandle>,
+    // Windows requires the acquiring thread to release these mutexes.
+    owner_thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl SessionOwnership {
@@ -388,11 +390,37 @@ impl NamedEvent {
         }
     }
 
-    /// True when signalled within the timeout.
-    pub fn wait(&self, timeout: std::time::Duration) -> bool {
-        let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
-        // SAFETY: valid handle.
-        (unsafe { WaitForSingleObject(self.0 .0, milliseconds) }) == WAIT_OBJECT_0
+    /// Listen to all product aliases on one thread until the desktop exits.
+    pub fn listen(events: Vec<Self>, on_show: impl Fn() -> bool + Send + 'static) -> Option<EventListener> {
+        if events.is_empty() { return None; }
+        // SAFETY: unnamed manual-reset event, owned until the listener exits.
+        let stop = std::sync::Arc::new(OwnedHandle(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?));
+        let worker_stop = stop.clone();
+        let thread = std::thread::Builder::new().name("VineMix show events".into()).spawn(move || {
+            let mut handles = vec![worker_stop.0];
+            handles.extend(events.iter().map(|event| event.0.0));
+            loop {
+                // SAFETY: the closure owns all events for the entire wait.
+                let result = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
+                let index = result.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+                if index == 0 || index >= handles.len() || !on_show() { break; }
+            }
+        }).ok()?;
+        Some(EventListener { stop, thread: Some(thread) })
+    }
+}
+
+#[derive(Debug)]
+pub struct EventListener {
+    stop: std::sync::Arc<OwnedHandle>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for EventListener {
+    fn drop(&mut self) {
+        // SAFETY: the listener still owns this event.
+        unsafe { let _ = SetEvent(self.stop.0); }
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
 

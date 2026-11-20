@@ -217,7 +217,7 @@ impl BandReduction {
         let peak = left_detector[index].abs().max(right_detector[index].abs());
         // A stereo-linked sidechain keeps the image steady on consonants.
         let coefficient = if peak > self.envelope { DETECTOR_ATTACK } else { DETECTOR_RELEASE_20MS };
-        self.envelope = peak + coefficient * (self.envelope - peak);
+        self.envelope = denormal(peak + coefficient * (self.envelope - peak));
         let threshold = self.threshold.next();
         let minimum = self.floor.next();
         let desired =

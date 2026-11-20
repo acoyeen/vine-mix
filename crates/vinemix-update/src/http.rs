@@ -3,20 +3,21 @@
 //! github.com and may only redirect (at most three times) to GitHub's
 //! release-asset CDN. Cookies and automatic authentication are disabled.
 //!
-//! WinHTTP is used synchronously, on a transport thread per request. The
-//! caller waits for headers and body chunks with its cancellation callback
-//! and one deadline for the whole exchange; on either it closes the request
-//! handle, which ends a blocked send, receive or read instead of leaving it
-//! to a socket timeout.
+//! Each request has one worker. It submits asynchronous WinHTTP operations,
+//! so it can cancel a pending operation without closing a handle in use by
+//! another thread. Buffers live until WinHTTP signals final handle closure.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSetStatusCallback, WINHTTP_FLAG_ASYNC, WINHTTP_OPTION_CONTEXT_VALUE,
+    WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+    WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_AUTHENTICATION,
     WINHTTP_DISABLE_COOKIES, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
@@ -41,9 +42,6 @@ impl Drop for Handle {
         }
     }
 }
-
-// SAFETY: WinHTTP handles may be used from any thread.
-unsafe impl Send for Handle {}
 
 /// A parsed `https://host/path` URL on port 443 without credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,30 +153,68 @@ impl Target {
     }
 }
 
-/// The request handle shared between the transport thread (which blocks in
-/// WinHTTP) and the caller (which may abort it). WinHTTP documents closing a
-/// request handle from another thread as the way to end an in-progress
-/// synchronous operation; the handle is closed exactly once, by whoever takes
-/// it out of the slot.
-#[derive(Default)]
-struct Slot {
-    request: Mutex<Option<Handle>>,
-    aborted: AtomicBool,
+type Notification = (u32, u32);
+
+// WinHTTP may call back on its own threads. The worker owns and closes the
+// request, and retains the context until the final closing notification.
+unsafe extern "system" fn notify(
+    _: *mut std::ffi::c_void, context: usize, status: u32, _: *mut std::ffi::c_void, length: u32,
+) {
+    if context != 0 {
+        // SAFETY: AsyncRequest owns this boxed sender through HANDLE_CLOSING.
+        let sender = unsafe { &*(context as *const std::sync::mpsc::Sender<Notification>) }.clone();
+        let _ = sender.send((status, length));
+    }
 }
 
-impl Slot {
-    fn raw(&self) -> Option<*mut std::ffi::c_void> {
-        if self.aborted.load(Ordering::Acquire) {
-            return None;
+struct AsyncRequest {
+    handle: Option<Handle>,
+    sender: Box<std::sync::mpsc::Sender<Notification>>,
+    notifications: Receiver<Notification>,
+    buffer: Vec<u8>,
+}
+
+impl AsyncRequest {
+    fn new(handle: Handle) -> Result<Self, Failure> {
+        let (sender, notifications) = std::sync::mpsc::channel::<Notification>();
+        let sender = Box::new(sender);
+        let context = std::ptr::from_ref(&*sender) as usize;
+        let flags = WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+            | WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE | WINHTTP_CALLBACK_STATUS_READ_COMPLETE;
+        // SAFETY: valid request and pointer-sized option. No async operation
+        // has started. Registering on the request keeps parent handles independent.
+        unsafe {
+            WinHttpSetOption(Some(handle.0), WINHTTP_OPTION_CONTEXT_VALUE, Some(&context.to_ne_bytes())).map_err(|e| connection_error(&e))?;
+            let previous = WinHttpSetStatusCallback(handle.0, Some(notify), flags, 0);
+            if previous.is_some_and(|callback| callback as usize == usize::MAX) {
+                return Err(connection_error(&windows::core::Error::from_thread()));
+            }
         }
-        self.request.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|h| h.0)
+        Ok(Self { handle: Some(handle), sender, notifications, buffer: vec![0; 65536] })
     }
 
-    /// Ends any blocked send, receive or read and prevents further use.
-    fn abort(&self) {
-        self.aborted.store(true, Ordering::Release);
-        let handle = self.request.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        drop(handle);
+    fn wait(&self, expected: u32, cancelled: &AtomicBool, deadline: Instant) -> Result<u32, Failure> {
+        loop {
+            if cancelled.load(Ordering::Acquire) { return Err(Failure::Cancelled); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err(timed_out()); }
+            match self.notifications.recv_timeout(remaining.min(POLL)) {
+                Ok((status, length)) if status == expected => return Ok(length),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                _ => return Err(Failure::Unavailable("The update response was interrupted. Try again.".into())),
+            }
+        }
+    }
+}
+
+impl Drop for AsyncRequest {
+    fn drop(&mut self) {
+        drop(self.handle.take());
+        // Closing cancels any pending operation. WinHTTP may still be using
+        // the read buffer or callback context until this last notification.
+        while let Ok((status, _)) = self.notifications.recv() {
+            if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING { break; }
+        }
     }
 }
 
@@ -199,13 +235,13 @@ enum Message {
 
 /// A request running on its own thread. Dropping it aborts the request.
 struct Transport {
-    slot: Arc<Slot>,
+    cancelled: Arc<AtomicBool>,
     messages: Receiver<Message>,
 }
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        self.slot.abort();
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -214,21 +250,19 @@ const POLL: Duration = Duration::from_millis(25);
 
 impl Transport {
     fn start(target: Target, asset: bool, deadline: Instant) -> Result<Self, Failure> {
-        let slot = Arc::new(Slot::default());
+        let cancelled = Arc::new(AtomicBool::new(false));
         // A small bound gives the reader back-pressure without stalling it.
         let (sender, messages) = std::sync::mpsc::sync_channel(4);
-        let worker = slot.clone();
+        let worker = cancelled.clone();
         std::thread::Builder::new()
             .name("vinemix-update-http".into())
             .spawn(move || {
                 if let Err(failure) = run(&target, asset, deadline, &worker, &sender) {
                     let _ = sender.send(Message::Failed(failure));
                 }
-                // The request (if still present) closes before its parents.
-                worker.abort();
             })
             .map_err(|_| Failure::Unavailable("The update service could not be reached.".into()))?;
-        Ok(Self { slot, messages })
+        Ok(Self { cancelled, messages })
     }
 
     /// The next message, or an error as soon as the caller cancels or the
@@ -237,12 +271,12 @@ impl Transport {
     fn next(&self, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<Message, Failure> {
         loop {
             if cancelled() {
-                self.slot.abort();
+                self.cancelled.store(true, Ordering::Release);
                 return Err(Failure::Cancelled);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                self.slot.abort();
+                self.cancelled.store(true, Ordering::Release);
                 return Err(timed_out());
             }
             match self.messages.recv_timeout(remaining.min(POLL)) {
@@ -258,7 +292,7 @@ impl Transport {
 }
 
 /// The transport thread: one request, headers first, then the body in chunks.
-fn run(target: &Target, asset: bool, deadline: Instant, slot: &Slot, sender: &SyncSender<Message>) -> Result<(), Failure> {
+fn run(target: &Target, asset: bool, deadline: Instant, cancelled: &AtomicBool, sender: &SyncSender<Message>) -> Result<(), Failure> {
     let unreachable = || Failure::Unavailable("The update service could not be reached.".into());
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
@@ -270,7 +304,7 @@ fn run(target: &Target, asset: bool, deadline: Instant, slot: &Slot, sender: &Sy
     let agent = wide("VineMix-Updater/1.0");
     let access = if target.secure { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY } else { WINHTTP_ACCESS_TYPE_NO_PROXY };
     // SAFETY: valid strings; handles closed by `Handle`.
-    let session = Handle(unsafe { WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0) });
+    let session = Handle(unsafe { WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), WINHTTP_FLAG_ASYNC) });
     if session.0.is_null() {
         return Err(unreachable());
     }
@@ -298,43 +332,44 @@ fn run(target: &Target, asset: bool, deadline: Instant, slot: &Slot, sender: &Sy
     let features = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
     // SAFETY: valid request; option buffers are 4-byte values.
     unsafe {
-        let _ = WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never.to_ne_bytes()));
-        let _ = WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&features.to_ne_bytes()));
+        WinHttpSetOption(Some(request.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&never.to_ne_bytes())).map_err(|e| connection_error(&e))?;
+        WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&features.to_ne_bytes())).map_err(|e| connection_error(&e))?;
     }
-    // From here the caller can abort the request at any time.
-    *slot.request.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
-    let stopped = || Failure::Cancelled;
     let headers = if asset {
         "Accept: application/octet-stream\r\n".to_owned()
     } else {
         "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n".to_owned()
     };
     let headers = wide(&headers);
-    let request = slot.raw().ok_or_else(stopped)?;
-    // SAFETY: valid request and header buffer (length excludes the NUL).
-    unsafe { WinHttpSendRequest(request, Some(&headers[..headers.len() - 1]), None, 0, 0, 0) }.map_err(|e| connection_error(&e))?;
-    let request = slot.raw().ok_or_else(stopped)?;
-    // SAFETY: valid request.
-    unsafe { WinHttpReceiveResponse(request, std::ptr::null_mut()) }.map_err(|e| connection_error(&e))?;
-    let request = slot.raw().ok_or_else(stopped)?;
+    let raw = request.0;
+    let mut request = AsyncRequest::new(request)?;
+    let context = std::ptr::from_ref(&*request.sender) as usize;
+    if cancelled.load(Ordering::Acquire) { return Err(Failure::Cancelled); }
+    // SAFETY: only this worker uses the handle. Headers and callback context
+    // outlive the pending send, including cancellation on the error path.
+    unsafe { WinHttpSendRequest(raw, Some(&headers[..headers.len() - 1]), None, 0, 0, context) }.map_err(|e| connection_error(&e))?;
+    request.wait(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, cancelled, deadline)?;
+    // SAFETY: the send completed and no other operation is pending.
+    unsafe { WinHttpReceiveResponse(raw, std::ptr::null_mut()) }.map_err(|e| connection_error(&e))?;
+    request.wait(WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, cancelled, deadline)?;
     let head = Head {
-        status: query_number(request, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0),
-        content_length: query_text(request, WINHTTP_QUERY_CONTENT_LENGTH, None).and_then(|t| t.trim().parse().ok()),
-        retry_after: query_text(request, WINHTTP_QUERY_RETRY_AFTER, None).is_some(),
-        rate_limit_exhausted: query_text(request, WINHTTP_QUERY_CUSTOM, Some("X-RateLimit-Remaining")).is_some_and(|v| v.trim() == "0"),
-        location: query_text(request, WINHTTP_QUERY_LOCATION, None),
+        status: query_number(raw, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0),
+        content_length: query_text(raw, WINHTTP_QUERY_CONTENT_LENGTH, None).and_then(|t| t.trim().parse().ok()),
+        retry_after: query_text(raw, WINHTTP_QUERY_RETRY_AFTER, None).is_some(),
+        rate_limit_exhausted: query_text(raw, WINHTTP_QUERY_CUSTOM, Some("X-RateLimit-Remaining")).is_some_and(|v| v.trim() == "0"),
+        location: query_text(raw, WINHTTP_QUERY_LOCATION, None),
     };
     if sender.send(Message::Head(head)).is_err() {
         return Ok(());
     }
-    let mut buffer = vec![0u8; 65536];
     loop {
-        let request = slot.raw().ok_or_else(stopped)?;
-        let mut read = 0u32;
-        // SAFETY: valid request and buffer.
-        unsafe { WinHttpReadData(request, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut read) }
-            .map_err(|_| Failure::Unavailable("The update response was interrupted. Try again.".into()))?;
-        let message = if read == 0 { Message::End } else { Message::Chunk(buffer[..read as usize].to_vec()) };
+        if cancelled.load(Ordering::Acquire) { return Err(Failure::Cancelled); }
+        // SAFETY: the worker submits only one read at a time. Its fixed-size
+        // buffer stays alive until completion or final handle closure.
+        unsafe { WinHttpReadData(raw, request.buffer.as_mut_ptr().cast(), request.buffer.len() as u32, std::ptr::null_mut()) }
+            .map_err(|e| connection_error(&e))?;
+        let read = request.wait(WINHTTP_CALLBACK_STATUS_READ_COMPLETE, cancelled, deadline)? as usize;
+        let message = if read == 0 { Message::End } else { Message::Chunk(request.buffer[..read].to_vec()) };
         let done = read == 0;
         if sender.send(message).is_err() || done {
             return Ok(());

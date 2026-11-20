@@ -20,7 +20,7 @@ pub const HOP_FRAMES: usize = 2400;
 pub const FLOOR_DB: f32 = -90.0;
 
 struct Window {
-    samples: [Frame; FFT_FRAMES],
+    samples: Box<[Frame]>,
     frame: u64,
     revision: u64,
 }
@@ -42,7 +42,7 @@ const INDEX_MASK: u32 = 3;
 
 impl Mailbox {
     fn new() -> Arc<Self> {
-        let window = || UnsafeCell::new(Window { samples: [Frame::SILENT; FFT_FRAMES], frame: 0, revision: 0 });
+        let window = || UnsafeCell::new(Window { samples: vec![Frame::SILENT; FFT_FRAMES].into_boxed_slice(), frame: 0, revision: 0 });
         Arc::new(Self { slots: [window(), window(), window()], middle: AtomicU32::new(1) })
     }
 }
@@ -51,7 +51,7 @@ impl Mailbox {
 pub struct SpectrumProducer {
     mailbox: Arc<Mailbox>,
     slot: u32,
-    ring: Box<[Frame; FFT_FRAMES]>,
+    ring: Box<[Frame]>,
     write: usize,
     filled: usize,
     since_publish: usize,
@@ -64,11 +64,11 @@ pub struct SpectrumConsumer {
     mailbox: Arc<Mailbox>,
     slot: u32,
     view: View,
-    window: Box<[f64; FFT_FRAMES]>,
-    reversed: Box<[usize; FFT_FRAMES]>,
-    fft: Box<[(f64, f64); FFT_FRAMES]>,
-    twiddles: Box<[(f64, f64); FFT_FRAMES / 2]>,
-    powers: Box<[f64; FFT_FRAMES / 2 + 1]>,
+    window: Box<[f64]>,
+    reversed: Box<[usize]>,
+    fft: Box<[(f64, f64)]>,
+    twiddles: Box<[(f64, f64)]>,
+    powers: Box<[f64]>,
     limits: [(f64, f64); BIN_COUNT],
     window_sum: f64,
 }
@@ -101,8 +101,8 @@ pub fn frequency_hz(index: usize) -> f64 {
 /// Creates a connected producer and consumer starting at `revision`.
 pub fn live_spectrum(revision: u64) -> (SpectrumProducer, SpectrumConsumer) {
     let mailbox = Mailbox::new();
-    let mut window = Box::new([0.0; FFT_FRAMES]);
-    let mut reversed = Box::new([0usize; FFT_FRAMES]);
+    let mut window = vec![0.0; FFT_FRAMES].into_boxed_slice();
+    let mut reversed = vec![0usize; FFT_FRAMES].into_boxed_slice();
     let mut window_sum = 0.0;
     for n in 0..FFT_FRAMES {
         window[n] = 0.5 - 0.5 * (2.0 * PI * n as f64 / FFT_FRAMES as f64).cos();
@@ -115,7 +115,7 @@ pub fn live_spectrum(revision: u64) -> (SpectrumProducer, SpectrumConsumer) {
         }
         reversed[n] = reverse;
     }
-    let mut twiddles = Box::new([(0.0, 0.0); FFT_FRAMES / 2]);
+    let mut twiddles = vec![(0.0, 0.0); FFT_FRAMES / 2].into_boxed_slice();
     for (n, twiddle) in twiddles.iter_mut().enumerate() {
         let angle = -2.0 * PI * n as f64 / FFT_FRAMES as f64;
         *twiddle = (angle.cos(), angle.sin());
@@ -132,7 +132,7 @@ pub fn live_spectrum(revision: u64) -> (SpectrumProducer, SpectrumConsumer) {
     let producer = SpectrumProducer {
         mailbox: mailbox.clone(),
         slot: 2,
-        ring: Box::new([Frame::SILENT; FFT_FRAMES]),
+        ring: vec![Frame::SILENT; FFT_FRAMES].into_boxed_slice(),
         write: 0,
         filled: 0,
         since_publish: 0,
@@ -145,9 +145,9 @@ pub fn live_spectrum(revision: u64) -> (SpectrumProducer, SpectrumConsumer) {
         view: View { db: [FLOOR_DB; BIN_COUNT], frame: 0, revision },
         window,
         reversed,
-        fft: Box::new([(0.0, 0.0); FFT_FRAMES]),
+        fft: vec![(0.0, 0.0); FFT_FRAMES].into_boxed_slice(),
         twiddles,
-        powers: Box::new([0.0; FFT_FRAMES / 2 + 1]),
+        powers: vec![0.0; FFT_FRAMES / 2 + 1].into_boxed_slice(),
         limits,
         window_sum,
     };

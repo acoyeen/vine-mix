@@ -134,11 +134,7 @@ function VerifyCandidate {
     $engineNumeric = (Get-Item -LiteralPath $candidateEngine).VersionInfo.FileVersion
     $uiNumeric = (Get-Item -LiteralPath $candidateUi).VersionInfo.FileVersion
     if (-not $engineNumeric -or $engineNumeric -cne $uiNumeric) { throw 'Candidate controller and engine have different Windows file versions.' }
-    foreach ($runtime in @('libc++.dll', 'libunwind.dll', 'libwinpthread-1.dll')) {
-        if ((FileHash (Join-Path $candidate $runtime)) -cne (FileHash (Join-Path $package $runtime))) {
-            throw "Candidate runtime differs from the installed package: $runtime. This update preserves the installed runtime libraries."
-        }
-    }
+    Assert-UiActivationRuntime $candidate (Get-UiActivationRuntimeHashes $package) 'Candidate runtime libraries differ from the installed package.'
 }
 function HoldUpdateGuard {
     if (-not $script:updateMutex) {

@@ -108,14 +108,14 @@ pub fn respond(engine: &Engine, line: &[u8]) -> (String, bool) {
 /// length framing can receive a larger full snapshot in bounded pipe writes.
 fn encode_response(response: &Value, length_framing: bool) -> String {
     let mut body = model_json::dump(response);
+    if body.len() > MAXIMUM_CONTROL_RESPONSE_BYTES {
+        return model_json::dump(&json!({
+            "protocolVersion": 1, "requestId": response.get("requestId"),
+            "ok": false, "errorCode": "snapshot_too_large",
+            "error": "This audio inventory exceeds the supported 16 MiB snapshot limit."
+        })) + "\n";
+    }
     if length_framing && body.len() > MAXIMUM_CONTROL_MESSAGE_BYTES {
-        if body.len() > MAXIMUM_CONTROL_RESPONSE_BYTES {
-            return model_json::dump(&json!({
-                "protocolVersion": 1, "requestId": response.get("requestId"),
-                "ok": false, "errorCode": "snapshot_too_large",
-                "error": "This audio inventory exceeds the supported 16 MiB snapshot limit."
-            })) + "\n";
-        }
         return format!("~{}\n{body}\n", body.len());
     }
     body.push('\n');
@@ -125,6 +125,17 @@ fn encode_response(response: &Value, length_framing: bool) -> String {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn both_response_formats_enforce_the_snapshot_limit() {
+        let response = json!({"ok": true, "requestId": "r", "data": "x".repeat(MAXIMUM_CONTROL_RESPONSE_BYTES)});
+        for framed in [false, true] {
+            let text = encode_response(&response, framed);
+            let error: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(error["requestId"], "r");
+            assert_eq!(error["errorCode"], "snapshot_too_large");
+        }
+    }
 
     #[test]
     fn large_inventory_uses_the_negotiated_byte_count() {
@@ -166,7 +177,7 @@ mod pipe {
     };
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
     use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
@@ -306,25 +317,26 @@ mod pipe {
             bInheritHandle: false.into(),
         };
         let name = vinemix_platform::wide(pipe_name);
+        // SAFETY: valid name and security attributes.
+        let pipe = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(name.as_ptr()),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                65536,
+                65536,
+                0,
+                Some(&security),
+            )
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            return Err("Cannot create the local control connection.".into());
+        }
+        let pipe = Pipe(pipe);
+        let event = Event::new(true).map_err(|_| "Cannot create the control event.".to_owned())?;
         while !engine.stopping() {
-            // SAFETY: valid name and security attributes.
-            let pipe = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(name.as_ptr()),
-                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                    1,
-                    65536,
-                    65536,
-                    0,
-                    Some(&security),
-                )
-            };
-            if pipe == INVALID_HANDLE_VALUE {
-                return Err("Cannot create the local control connection.".into());
-            }
-            let pipe = Pipe(pipe);
-            let event = Event::new(true).map_err(|_| "Cannot create the control event.".to_owned())?;
+            event.reset();
             let mut operation = OVERLAPPED { hEvent: event.handle(), ..Default::default() };
             // SAFETY: OVERLAPPED outlives the operation (we wait or cancel).
             let connected = unsafe { ConnectNamedPipe(pipe.0, Some(&mut operation)) }.is_ok();
@@ -334,6 +346,10 @@ mod pipe {
                 if error != ERROR_PIPE_CONNECTED
                     && !(error == ERROR_IO_PENDING && complete(pipe.0, &mut operation, engine, &event, None).is_some())
                 {
+                    if engine.stopping() { break; }
+                    // A client may connect and close before ConnectNamedPipe runs.
+                    // SAFETY: owned pipe, no pending I/O after complete returns.
+                    unsafe { let _ = DisconnectNamedPipe(pipe.0); }
                     continue;
                 }
             }
@@ -350,11 +366,14 @@ mod pipe {
                     None => Instant::now() + timeouts.idle,
                 };
                 let Some(received) = read_chunk(pipe.0, &mut buffer, engine, &event, deadline).filter(|&n| n > 0) else { break };
+                let arrived = Instant::now();
                 pending.extend_from_slice(&buffer[..received as usize]);
-                if pending.len() > MAXIMUM_CONTROL_MESSAGE_BYTES {
-                    break;
-                }
                 while let Some(newline) = pending.iter().position(|&b| b == b'\n') {
+                    if newline + 1 > MAXIMUM_CONTROL_MESSAGE_BYTES {
+                        keep_reading = false;
+                        break;
+                    }
+                    request_began = None;
                     let line: Vec<u8> = pending.drain(..=newline).collect();
                     let (text, shutdown) = respond(engine, &line[..line.len() - 1]);
                     if !write_all(pipe.0, text.as_bytes(), engine, &event, Instant::now() + timeouts.response) {
@@ -367,7 +386,8 @@ mod pipe {
                         break;
                     }
                 }
-                request_began = if pending.is_empty() { None } else { request_began.or_else(|| Some(Instant::now())) };
+                if pending.len() >= MAXIMUM_CONTROL_MESSAGE_BYTES { break; }
+                if !pending.is_empty() { request_began.get_or_insert(arrived); }
             }
             // SAFETY: cancel outstanding I/O and disconnect the client.
             unsafe {

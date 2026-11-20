@@ -476,10 +476,6 @@ impl Engine {
         let configuration = store.load();
         let warning = store.warning().to_owned();
         let log_path = store.path().parent().map(|p| p.join("engine.log")).unwrap_or_else(|| PathBuf::from("engine.log"));
-        // Panics abort (no unwinding across the realtime threads); record the
-        // message and source location so the restart has a reason in the log.
-        let panic_log = crate::log::Log::new(log_path.clone());
-        std::panic::set_hook(Box::new(move |info| panic_log.write(&format!("Fatal error: {info}"))));
         let catalog = Arc::new(DeviceCatalog::new().map_err(|_| message("Could not create device notification events"))?);
         let endpoints = catalog.enumerate();
         let physical_settings = physical_settings_path(&store);
@@ -526,7 +522,7 @@ impl Engine {
                 if state.store.writable() {
                     let plan = compile_graph(&state.configuration.graph)?;
                     let configuration = state.configuration.clone();
-                    let runtime = prepare(inner, &mut state, &configuration, plan, None)?;
+                    let runtime = prepare(inner, &mut state, &configuration, plan, None, &inner.catalog.enumerate())?;
                     publish(inner, &mut state, runtime);
                 }
             }
@@ -581,6 +577,17 @@ impl Engine {
         self.inner.started.store(false, Ordering::Release);
     }
 
+    /// Called once by the engine executable. Embedded and test engines leave
+    /// the host process's panic reporting alone.
+    pub fn install_panic_reporter(&self) {
+        let panic_log = crate::log::Log::new(self.inner.log.path().to_owned());
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            panic_log.write(&format!("Fatal error: {info}"));
+            previous(info);
+        }));
+    }
+
     pub fn endpoints(&self) -> Vec<Endpoint> {
         self.inner.inventory.lock().unwrap_or_else(|e| e.into_inner()).endpoints.clone()
     }
@@ -613,7 +620,8 @@ impl Engine {
         // One validation and one compilation per accepted edit: the plan
         // built here is the one published, and the store accepts the proof.
         let (validated, plan) = validate_and_compile(&config)?;
-        validate_endpoints(&self.endpoints(), &config)?;
+        let devices = inner.catalog.enumerate();
+        validate_endpoints(&devices, &config)?;
         let current = inner.published.load(Ordering::Acquire);
         // SAFETY: published runtimes are owned by `state.runtimes`, which we hold.
         let current = unsafe { current.as_ref() };
@@ -621,7 +629,6 @@ impl Engine {
         // Every stream the published runtime uses is still the right one.
         let ports_unchanged = current.is_some_and(|c| {
             (same_plan || same_indexing(&c.plan, &plan)) && {
-                let devices = inner.catalog.enumerate();
                 plan.nodes.iter().enumerate().all(|(i, node)| {
                     let target = node.kind.is_sink().then(|| resolve_output(&config.graph.nodes[i], &devices));
                     c.ports[i].as_ref().is_none_or(|port| port.matches(&config.graph.nodes[i], target.as_ref()))
@@ -632,7 +639,7 @@ impl Engine {
         // A parameter edit (same nodes, cables and streams) keeps the
         // processor: no effect storage is allocated and no state is copied.
         let share = if ports_unchanged { current.map(|c| c.processor.clone()) } else { None };
-        let runtime = if audio_unchanged { None } else { Some(prepare(inner, &mut state, &config, plan, share)?) };
+        let runtime = if audio_unchanged { None } else { Some(prepare(inner, &mut state, &config, plan, share, &devices)?) };
         if persist {
             state.store.save_validated(validated)?;
             state.unsaved = false;
@@ -693,7 +700,7 @@ impl Engine {
         let configuration = state.configuration.clone();
         let result = compile_graph(&configuration.graph)
             .map_err(EngineError::from)
-            .and_then(|plan| prepare(inner, &mut state, &configuration, plan, None));
+            .and_then(|plan| prepare(inner, &mut state, &configuration, plan, None, &inner.catalog.enumerate()));
         match result {
             Ok(runtime) => {
                 publish(inner, &mut state, runtime);
@@ -844,6 +851,7 @@ fn prepare(
     config: &Configuration,
     plan: GraphPlan,
     share: Option<Arc<AudioCell<GraphProcessor>>>,
+    devices: &[Endpoint],
 ) -> Result<Box<Runtime>, EngineError> {
     retire(inner, state);
     // Bound pending long Echo buffers before allocating, opening workers or
@@ -865,7 +873,6 @@ fn prepare(
     let previous = inner.published.load(Ordering::Acquire);
     // SAFETY: the published runtime is owned by `state.runtimes`, held here.
     let previous = unsafe { previous.as_ref() };
-    let devices = inner.catalog.enumerate();
     for i in 0..count {
         let node = &config.graph.nodes[i];
         let kind = runtime.plan.nodes[i].kind;
@@ -879,7 +886,7 @@ fn prepare(
             }
         }
         runtime.meters.push(meter.unwrap_or_default());
-        let target = kind.is_sink().then(|| resolve_output(node, &devices));
+        let target = kind.is_sink().then(|| resolve_output(node, devices));
         if kind == GraphKind::Eq && runtime.spectra[i].is_none() {
             let revision = inner.spectrum_revision.fetch_add(1, Ordering::Relaxed) + 1;
             runtime.spectra[i] = Some(Arc::new(Spectrum::new(revision)));
@@ -941,7 +948,7 @@ fn refresh_output_ports(inner: &Inner, state: &mut ConfigState) {
         let configuration = state.configuration.clone();
         let result = compile_graph(&configuration.graph)
             .map_err(EngineError::from)
-            .and_then(|plan| prepare(inner, state, &configuration, plan, None));
+            .and_then(|plan| prepare(inner, state, &configuration, plan, None, &devices));
         match result {
             Ok(runtime) => publish(inner, state, runtime),
             Err(error) => inner.log.write(&format!("Output refresh: {error}")),
@@ -1111,6 +1118,23 @@ fn snapshot(inner: &Inner, known: Known<'_>, interest: Interest<'_>) -> Value {
 }
 
 type Block = [Frame; QUANTUM_FRAMES];
+
+fn output_sample(sample: f64) -> f32 {
+    if sample.is_finite() { sample.clamp(-1.0, 1.0) as f32 } else { 0.0 }
+}
+
+#[cfg(test)]
+mod output_tests {
+    #[test]
+    fn endpoint_samples_are_finite_and_bounded() {
+        for sample in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(super::output_sample(sample), 0.0);
+        }
+        for sample in [-2.0, -0.25, 0.5, 2.0] {
+            assert_eq!(super::output_sample(sample), sample.clamp(-1.0, 1.0) as f32);
+        }
+    }
+}
 
 /// The mixer thread.
 fn mix_loop(inner: &Inner) {
@@ -1373,7 +1397,7 @@ fn mix_loop(inner: &Inner) {
                     right = right * weight + previous_right * (1.0 - weight);
                     clipped = clipped || left.abs() > 1.0 || right.abs() > 1.0;
                     // Clamp only the final endpoint sum; contributions may cancel.
-                    *out = Frame::new(left.clamp(-1.0, 1.0) as f32, right.clamp(-1.0, 1.0) as f32);
+                    *out = Frame::new(output_sample(left), output_sample(right));
                 }
                 // SAFETY: live runtime.
                 if let (true, Some(active)) = (clipped, unsafe { active.as_ref() }) {

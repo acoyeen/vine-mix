@@ -9,6 +9,3 @@ include = ["src/**", "model/**", "Cargo.toml"]
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-cc = "1"
