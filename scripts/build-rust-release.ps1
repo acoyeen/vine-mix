@@ -27,6 +27,7 @@ param(
     [string]$ToolsDirectory = '',
     [string]$PythonPath = '',
     [switch]$SkipInstaller,
+    [switch]$DevelopmentBuild,
     # Builds from a tree that differs from its commit. Every identity then says
     # "dirty" and the receipt is not a release-candidate receipt.
     [switch]$AllowDirty
@@ -127,6 +128,9 @@ function Assert-BuildIdentity([string]$SmokeDirectory, [string]$Mode) {
     # Newer PowerShell turns ISO timestamp strings into DateTime objects.
     $reportedTime = $build.builtUtc
     if ($reportedTime -is [DateTime]) { $reportedTime = $reportedTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $display = $release.displayVersion
+    if ($DevelopmentBuild) { $display += ' · Development build' }
+    if ($report.displayVersion -cne $display) { throw "$Mode desktop displays an unexpected build label." }
     if (-not $report.passed -or $report.mode -cne $Mode -or $report.version -cne $version -or $null -eq $build -or
         [string]$build.sourceRevision -cne $revision -or [string]$build.sourceSnapshotSha256 -cne $source.sourceSnapshotSha256 -or
         [string]$reportedTime -cne $buildTime) {
@@ -139,7 +143,8 @@ $env:VINEMIX_SOURCE_SNAPSHOT_SHA256 = $source.sourceSnapshotSha256
 $env:VINEMIX_BUILD_TIMESTAMP = $buildTime
 Push-Location $project
 try {
-    & cargo build --release --locked --target $target --target-dir $targetDirectory -p vinemix-ui -p vinemix-engine -p vinemix-setup-helper
+    $desktopFeatures = if ($DevelopmentBuild) { @('--features', 'vinemix-ui/development-build') } else { @() }
+    & cargo build --release --locked --target $target --target-dir $targetDirectory -p vinemix-ui -p vinemix-engine -p vinemix-setup-helper @desktopFeatures
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed.' }
     # Checked, not rewritten: a release never modifies its own source tree.
     & $python @pythonArgs (Join-Path $project 'tools\rust-notices.py') --check --require-reviewed
@@ -187,7 +192,7 @@ $env:VINEMIX_RUNTIME_ZIP = Join-Path $packed 'VineMix.Runtime.zip'
 $env:VINEMIX_RUNTIME_MANIFEST = Join-Path $packed 'VineMix.Runtime.manifest.json'
 Push-Location $project
 try {
-    $features = 'standalone'
+    $features = if ($DevelopmentBuild) { 'standalone,development-build' } else { 'standalone' }
     & cargo build --release --locked --target $target -p vinemix-ui --features $features --target-dir $targetDirectory
     if ($LASTEXITCODE -ne 0) { throw 'The standalone build failed.' }
 } finally {
@@ -277,7 +282,7 @@ $receipt = [ordered]@{
     numericVersion = $numeric
     builtUtc = $buildTime
     # False for -AllowDirty builds: the commit alone does not describe them.
-    releaseCandidate = [bool]$source.inputsMatchCommit
+    releaseCandidate = ($source.inputsMatchCommit -and -not $DevelopmentBuild)
     embeddedSourceRevision = $revision
     source = [ordered]@{
         gitHead = $source.gitHead
@@ -304,6 +309,7 @@ $receipt = [ordered]@{
     }
     inputs = $inputs
     build = [ordered]@{
+        developmentBuild = [bool]$DevelopmentBuild
         profile = 'release'
         cargoArguments = ('build --release --locked --target ' + $target)
         packages = @('vinemix-ui', 'vinemix-engine', 'vinemix-setup-helper')

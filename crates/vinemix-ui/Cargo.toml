@@ -13,6 +13,7 @@ workspace = true
 # The single-file distribution: VineMix.exe carries the engine runtime.
 # Build with VINEMIX_RUNTIME_ZIP and VINEMIX_RUNTIME_MANIFEST set.
 standalone = []
+development-build = []
 # Retained for compatibility with pre-0.6 local build commands. All editions use the original VineMix icon.
 rust-edition = []
 

@@ -197,6 +197,10 @@ fn minimap_click_and_drag_move_the_view() {
 fn the_whole_application_draws_headlessly() {
     let app = AppHarness::new(1280.0, 800.0, 1.0);
     let painted: Vec<String> = app.harness.painted_text().into_iter().map(|(text, _)| text).collect();
+    let base = vinemix_platform::release::DISPLAY_VERSION;
+    let version = if cfg!(feature = "development-build") { format!("{base} · Development build") } else { base.to_owned() };
+    assert!(painted.contains(&version), "title bar version: {painted:?}");
+    assert!(crate::ui::about::full_information().starts_with(&format!("VineMix {version}\n")));
     assert!(painted.iter().any(|t| t == "Settings"), "title bar: {painted:?}");
     assert!(painted.iter().any(|t| t == "Add"), "toolbar");
     assert!(painted.len() > 20, "the preview workspace is on the canvas ({} text runs)", painted.len());

@@ -41,6 +41,19 @@ pub fn build_identity() -> serde_json::Value {
     })
 }
 
+/// The title bar and About identify personal builds even when built from a clean commit.
+pub(crate) fn display_version() -> &'static str {
+    #[cfg(feature = "development-build")]
+    {
+        static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!("{} · Development build", vinemix_platform::release::DISPLAY_VERSION)
+        });
+        &VERSION
+    }
+    #[cfg(not(feature = "development-build"))]
+    { vinemix_platform::release::DISPLAY_VERSION }
+}
+
 /// Version and build information for bug reports (`ReleaseInfo.FullInformation`).
 /// The .NET runtime line becomes the Rust toolchain line.
 pub fn full_information() -> String {
@@ -67,7 +80,7 @@ Configuration: {}
 Distribution: {}
 Platform: Windows {platform}
 Rust: {}",
-        vinemix_platform::release::DISPLAY_VERSION,
+        display_version(),
         vinemix_platform::release::VERSION,
         vinemix_platform::release::NUMERIC_VERSION,
         option_env!("VINEMIX_SOURCE_SNAPSHOT_SHA256").unwrap_or("unavailable"),

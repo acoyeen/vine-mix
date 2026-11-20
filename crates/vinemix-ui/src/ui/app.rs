@@ -457,7 +457,7 @@ impl App {
         let version = painter.text(
             Pos2::new(dot.x + 12.0, rect.center().y),
             Align2::LEFT_CENTER,
-            vinemix_platform::release::DISPLAY_VERSION,
+            super::about::display_version(),
             theme::font(11.0, Weight::Regular),
             theme::MUTED,
         );

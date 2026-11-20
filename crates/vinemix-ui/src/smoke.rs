@@ -81,7 +81,7 @@ pub fn run(directory: &Path) -> i32 {
         Ok(serde_json::json!({
             "passed": checks(&mixer),
             "version": vinemix_platform::release::VERSION,
-            "displayVersion": vinemix_platform::release::DISPLAY_VERSION,
+            "displayVersion": crate::ui::about::display_version(),
             "mode": crate::runtime::build_mode(),
             "build": crate::ui::about::build_identity(),
             "payload": payload,
