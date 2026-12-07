@@ -197,7 +197,7 @@ The released 0.5 client can cancel after download and before replacement. Succes
 
 **Pause removed by design · limitation remains** · 2026-11-18
 
-Keyboard play/pause passed a browser check on 19 November. The maintainer subsequently restored automatic playback and removed the visible control. Reduced motion selects a static wordmark. The ordinary-motion visitor still has no on-page pause. Revisit the design if that accessibility requirement is reopened. [Hero behaviour](../website-redesign/src/hero-reader.js) · [Homepage](../website-redesign/src/index.html)
+Keyboard play/pause passed a browser check on 19 November. The maintainer subsequently restored automatic playback and removed the visible control. Reduced motion selects a static wordmark. The ordinary-motion visitor still has no on-page pause. Revisit the design if that accessibility requirement is reopened. [Hero behaviour](https://github.com/acoyeen/vinemix-website/blob/main/src/hero-reader.js) · [Homepage](https://github.com/acoyeen/vinemix-website/blob/main/src/index.html)
 
 ## Fixes in the Rust releases
 
@@ -401,7 +401,7 @@ Effect configuration, state adoption and reset use copyable settings. The device
 
 **Published website** · 2026-11-18
 
-A verified or saved stable version forms the download floor. Older feeds cannot silently downgrade it. Website checks cover older, equal, newer, incomplete and prerelease candidates. [Release selection](../website-redesign/src/releases.js)
+A verified or saved stable version forms the download floor. Older feeds cannot silently downgrade it. Website checks cover older, equal, newer, incomplete and prerelease candidates. [Release selection](https://github.com/acoyeen/vinemix-website/blob/main/src/releases.js)
 
 <a id="issue-057"></a>
 
@@ -409,7 +409,7 @@ A verified or saved stable version forms the download floor. Older feeds cannot 
 
 **Published website** · 2026-11-18
 
-Both driver ZIP links now start with their visible labels. The published page passed the label-in-name check. OS speech input was outside that check. [Download panel](../website-redesign/src/index.html)
+Both driver ZIP links now start with their visible labels. The published page passed the label-in-name check. OS speech input was outside that check. [Download panel](https://github.com/acoyeen/vinemix-website/blob/main/src/index.html)
 
 <a id="issue-058"></a>
 
@@ -417,7 +417,7 @@ Both driver ZIP links now start with their visible labels. The published page pa
 
 **Published website** · 2026-11-18
 
-The published sharing metadata uses evergreen copy and a 1200 × 630 image. Third-party preview cache refresh is external to the site. [Homepage metadata](../website-redesign/src/index.html)
+The published sharing metadata uses evergreen copy and a 1200 × 630 image. Third-party preview cache refresh is external to the site. [Homepage metadata](https://github.com/acoyeen/vinemix-website/blob/main/src/index.html)
 
 <a id="issue-059"></a>
 
@@ -425,7 +425,7 @@ The published sharing metadata uses evergreen copy and a 1200 × 630 image. Thir
 
 **Published website** · 2026-11-18
 
-A missing nested page returned the recovery page and HTTP 404 on the canonical site and a redirect alias. [404 page](../website-redesign/src/404.html)
+A missing nested page returned the recovery page and HTTP 404 on the canonical site and a redirect alias. [404 page](https://github.com/acoyeen/vinemix-website/blob/main/src/404.html)
 
 <a id="issue-021"></a>
 
@@ -433,7 +433,7 @@ A missing nested page returned the recovery page and HTTP 404 on the canonical s
 
 **Published website** · 2026-10-27
 
-The October deployment corrected the expanded-logo flash, shader startup and initial scrollbar/page movement. Subsequent homepage changes are recorded in the [website publication history](../website-redesign/HOSTING.md).
+The October deployment corrected the expanded-logo flash, shader startup and initial scrollbar/page movement. Subsequent homepage changes are recorded in the [website publication history](https://github.com/acoyeen/vinemix-website/blob/main/HOSTING.md).
 
 <a id="issue-020"></a>
 
@@ -441,7 +441,7 @@ The October deployment corrected the expanded-logo flash, shader startup and ini
 
 **Published website** · 2026-10-27
 
-The hero Download link and keyboard skip use the shared section-navigation handler to move focus. Their fragment targets also work without JavaScript. [Navigation checks](../website-redesign/scripts/check-page-navigation.mjs)
+The hero Download link and keyboard skip use the shared section-navigation handler to move focus. Their fragment targets also work without JavaScript. [Navigation checks](https://github.com/acoyeen/vinemix-website/blob/main/scripts/check-page-navigation.mjs)
 
 <a id="issue-019"></a>
 
@@ -449,7 +449,7 @@ The hero Download link and keyboard skip use the shared section-navigation handl
 
 **Published website** · 2026-10-27
 
-The pipeline discards stale asynchronous results after disconnection or reconnection and waits for a usable layout before sizing. [Pipeline lifecycle checks](../website-redesign/scripts/check-pipeline.mjs)
+The pipeline discards stale asynchronous results after disconnection or reconnection and waits for a usable layout before sizing. [Pipeline lifecycle checks](https://github.com/acoyeen/vinemix-website/blob/main/scripts/check-pipeline.mjs)
 
 <a id="issue-018"></a>
 
@@ -457,7 +457,7 @@ The pipeline discards stale asynchronous results after disconnection or reconnec
 
 **Published website** · 2026-10-27
 
-Release discovery retries after reconnection and handles an in-flight failure without looping. The original reconnect cases were covered by the website regression checks. [Release checks](../website-redesign/scripts/check-releases.mjs)
+Release discovery retries after reconnection and handles an in-flight failure without looping. The original reconnect cases were covered by the website regression checks. [Release checks](https://github.com/acoyeen/vinemix-website/blob/main/scripts/check-releases.mjs)
 
 <a id="issue-017"></a>
 
@@ -465,7 +465,7 @@ Release discovery retries after reconnection and handles an in-flight failure wi
 
 **Published website** · 2026-10-27
 
-The compact symbol stays docked until expansion begins. The recorded browser check covered the trigger gap and completion after scrolling stopped. [Header behaviour](../website-redesign/src/header.js)
+The compact symbol stays docked until expansion begins. The recorded browser check covered the trigger gap and completion after scrolling stopped. [Header behaviour](https://github.com/acoyeen/vinemix-website/blob/main/src/header.js)
 
 <a id="issue-016"></a>
 
@@ -473,7 +473,7 @@ The compact symbol stays docked until expansion begins. The recorded browser che
 
 **Published website** · 2026-10-27
 
-The GitHub icon’s dark backing was removed and the icon follows the label’s inversion on hover and focus. The interaction passed the recorded local browser check. [Website styles](../website-redesign/src/styles.css)
+The GitHub icon’s dark backing was removed and the icon follows the label’s inversion on hover and focus. The interaction passed the recorded local browser check. [Website styles](https://github.com/acoyeen/vinemix-website/blob/main/src/styles.css)
 
 <a id="issue-015"></a>
 
@@ -481,7 +481,7 @@ The GitHub icon’s dark backing was removed and the icon follows the label’s 
 
 **Published website** · 2026-10-27
 
-The scroll cue fades as the visitor moves down the page. The recorded browser checks covered intermediate opacity, focus removal and restoration when scrolling back. [Scroll story](../website-redesign/src/scroll-story.js)
+The scroll cue fades as the visitor moves down the page. The recorded browser checks covered intermediate opacity, focus removal and restoration when scrolling back. [Scroll story](https://github.com/acoyeen/vinemix-website/blob/main/src/scroll-story.js)
 
 <a id="issue-014"></a>
 
@@ -489,7 +489,7 @@ The scroll cue fades as the visitor moves down the page. The recorded browser ch
 
 **Published website** · 2026-10-26
 
-The selected design now has one Download action on the hero and a boxed Docs link in the header. The earlier two-button mockup is retired. [Homepage](../website-redesign/src/index.html)
+The selected design now has one Download action on the hero and a boxed Docs link in the header. The earlier two-button mockup is retired. [Homepage](https://github.com/acoyeen/vinemix-website/blob/main/src/index.html)
 
 <a id="issue-013"></a>
 
@@ -497,7 +497,7 @@ The selected design now has one Download action on the hero and a boxed Docs lin
 
 **Published website** · 2026-10-25
 
-The story’s tone and Ducking cards now draw animated meter overlays. The page uses a visual simulation. [Story meters](../website-redesign/src/story-meters.js)
+The story’s tone and Ducking cards now draw animated meter overlays. The page uses a visual simulation. [Story meters](https://github.com/acoyeen/vinemix-website/blob/main/src/story-meters.js)
 
 <a id="issue-012"></a>
 
@@ -505,7 +505,7 @@ The story’s tone and Ducking cards now draw animated meter overlays. The page 
 
 **Published website** · 2026-10-25
 
-The scroll-story heading now takes its natural height. Historical viewport checks covered the revised layout. The original clipping was reported at a particular viewport and its cause was never reproduced there. [Story stylesheet](../website-redesign/src/story.css)
+The scroll-story heading now takes its natural height. Historical viewport checks covered the revised layout. The original clipping was reported at a particular viewport and its cause was never reproduced there. [Story stylesheet](https://github.com/acoyeen/vinemix-website/blob/main/src/story.css)
 
 <a id="issue-010"></a>
 
@@ -603,7 +603,7 @@ The Beta 4 engine’s version text could cause an older worker to reject a valid
 
 **Reclassified** · 2026-10-24
 
-Reclassified as TWEAK-009. It covers website route layout and copy. The implemented walkthrough is in the [homepage source](../website-redesign/src/index.html).
+Reclassified as TWEAK-009. It covers website route layout and copy. The implemented walkthrough is in the [homepage source](https://github.com/acoyeen/vinemix-website/blob/main/src/index.html).
 
 <a id="issue-004"></a>
 

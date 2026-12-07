@@ -28,8 +28,8 @@ the shape. The application caption pairs the symbol with the approved outlined
 **VineMix** wordmark in one foreground colour, with full-width square i dots
 aligned to the capital letters and shorter i stems. Both symbol pieces and all
 letters share the live text brush, including Windows high-contrast foreground.
-The website reference is the monochrome header/hero in
-`website-redesign/src/index.html` and its white `src/favicon.svg`; the geometry
+The website reference is the monochrome header/hero in `src/index.html` of the
+website repository (`acoyeen/vinemix-website`) and its white `src/favicon.svg`; the geometry
 and existing caption proportions are preserved.
 Use **VineMix** consistently in Windows titles, accessible identity and tray commands.
 

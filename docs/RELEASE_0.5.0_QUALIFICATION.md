@@ -109,7 +109,7 @@ The website was updated after release verification. All **85 public files**
 match the prepared bytes and retain the three configured security headers.
 Saved fallback links, anonymous release discovery and reconnection select 0.5.0;
 hosting settings and domain routing were preserved. The
-[website cutover record](../website-redesign/HOSTING.md#050-beta-release-cutover--6-november-2026)
+[website cutover record](https://github.com/acoyeen/vinemix-website/blob/main/HOSTING.md#050-beta-release-cutover--6-november-2026)
 contains deployment identity and scope. No browser/computer-use automation was used.
 
 ## Local installation

@@ -178,7 +178,7 @@ blocked, showed the correct release and download/documentation/checksum links.
 No horizontal overflow or browser errors were observed in those cases.
 
 Worker settings and the previous version were preserved. The detailed website
-record is in [HOSTING.md](../website-redesign/HOSTING.md#040-beta-release-cutover--28-october-2026).
+record is in [HOSTING.md](https://github.com/acoyeen/vinemix-website/blob/main/HOSTING.md#040-beta-release-cutover--28-october-2026).
 
 ## Beta 1 through 5 download retirement
 
