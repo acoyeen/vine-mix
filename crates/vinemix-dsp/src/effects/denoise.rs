@@ -1,18 +1,17 @@
-//! Denoiser: SpeexDSP spectral suppression with an RNNoise neural option.
+//! Denoiser: RNNoise v0.2 on 10 ms blocks, blended with the original by the
+//! node's Mix.
 //!
-//! Both engines run on 10 ms blocks with fixed latency (960 and 1440 frames)
-//! and a matching delayed dry path, so graph Bypass stays aligned.
+//! The network adds a fixed 1440-frame latency. The dry path is delayed to
+//! match, so Mix and graph Bypass stay aligned.
 
-use vinemix_denoise::{RnNoise, SpeexPreprocessor};
+use vinemix_denoise::RnNoise;
 use vinemix_model::config::DenoiserSettings;
-use vinemix_model::SAMPLE_RATE;
 use vinemix_rt::Frame;
 
 use crate::util::{clean, frame, Smooth};
 
 const BLOCK: usize = 480;
-pub const SPEEX_LATENCY: usize = 960;
-pub const RNNOISE_LATENCY: usize = 1440;
+pub const LATENCY: usize = 1440;
 
 /// Engine-processed and delayed-dry frames for one input frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -21,175 +20,15 @@ pub struct Processed {
     pub dry: Frame,
 }
 
-pub struct SpeexDenoise {
-    active: [SpeexPreprocessor; 2],
-    pristine: [SpeexPreprocessor; 2],
-    input: [[i16; BLOCK]; 2],
-    output: [[i16; BLOCK]; 2],
-    dry: Box<[Frame; SPEEX_LATENCY]>,
-    position: usize,
-    dry_position: usize,
-    pub suppression: i32,
-    pub target_suppression: i32,
-}
-
-impl SpeexDenoise {
-    fn new() -> Self {
-        let make = || {
-            // AGC, dereverberation and VAD are off by construction.
-            let mut state = SpeexPreprocessor::new(BLOCK, SAMPLE_RATE);
-            state.set_noise_suppress(-18);
-            state
-        };
-        Self {
-            active: [make(), make()],
-            pristine: [make(), make()],
-            input: [[0; BLOCK]; 2],
-            output: [[0; BLOCK]; 2],
-            dry: Box::new([Frame::SILENT; SPEEX_LATENCY]),
-            position: 0,
-            dry_position: 0,
-            suppression: -18,
-            target_suppression: -18,
-        }
-    }
-
-    fn reset(&mut self) {
-        for channel in 0..2 {
-            self.active[channel].copy_state_from(&self.pristine[channel]);
-        }
-        self.input = [[0; BLOCK]; 2];
-        self.output = [[0; BLOCK]; 2];
-        self.dry.fill(Frame::SILENT);
-        self.position = 0;
-        self.dry_position = 0;
-        self.suppression = -18;
-        self.target_suppression = -18;
-    }
-
-    fn inherit(&mut self, old: &Self) {
-        for channel in 0..2 {
-            self.active[channel].copy_state_from(&old.active[channel]);
-        }
-        self.input = old.input;
-        self.output = old.output;
-        self.dry.copy_from_slice(&old.dry[..]);
-        self.position = old.position;
-        self.dry_position = old.dry_position;
-        self.suppression = old.suppression;
-        self.target_suppression = old.target_suppression;
-    }
-
-    fn apply_suppression(&mut self) {
-        for state in &mut self.active {
-            state.set_noise_suppress(self.suppression);
-        }
-    }
-
-    fn to_pcm(sample: f32) -> i16 {
-        (clean(f64::from(sample)).clamp(-1.0, 32767.0 / 32768.0) * 32768.0).round() as i16
-    }
-
-    fn process(&mut self, sample: Frame) -> Processed {
-        let delayed = self.dry[self.dry_position];
-        self.dry[self.dry_position] = sample;
-        self.dry_position = (self.dry_position + 1) % SPEEX_LATENCY;
-        let processed = Frame::new(
-            f32::from(self.output[0][self.position]) / 32768.0,
-            f32::from(self.output[1][self.position]) / 32768.0,
-        );
-        self.input[0][self.position] = Self::to_pcm(sample.left);
-        self.input[1][self.position] = Self::to_pcm(sample.right);
-        self.position += 1;
-        if self.position == BLOCK {
-            self.position = 0;
-            // A live reduction edit advances at most 1 dB per 10 ms frame;
-            // Speex's overlap-add handles the within-frame transition.
-            if self.suppression != self.target_suppression {
-                self.suppression += (self.target_suppression - self.suppression).clamp(-1, 1);
-                self.apply_suppression();
-            }
-            for channel in 0..2 {
-                self.output[channel] = self.input[channel];
-                self.active[channel].run(&mut self.output[channel]);
-            }
-        }
-        Processed { wet: processed, dry: delayed }
-    }
-}
-
-pub struct NeuralDenoise {
+pub struct Denoise {
     active: [Box<RnNoise>; 2],
     pristine: [Box<RnNoise>; 2],
     input: [[f32; BLOCK]; 2],
     output: [[f32; BLOCK]; 2],
-    dry: Box<[Frame; RNNOISE_LATENCY]>,
+    dry: Box<[Frame; LATENCY]>,
     position: usize,
     dry_position: usize,
-}
-
-impl NeuralDenoise {
-    fn new() -> Self {
-        assert_eq!(RnNoise::FRAME_SIZE, BLOCK, "Unexpected RNNoise frame size.");
-        Self {
-            active: [RnNoise::new(), RnNoise::new()],
-            pristine: [RnNoise::new(), RnNoise::new()],
-            input: [[0.0; BLOCK]; 2],
-            output: [[0.0; BLOCK]; 2],
-            dry: Box::new([Frame::SILENT; RNNOISE_LATENCY]),
-            position: 0,
-            dry_position: 0,
-        }
-    }
-
-    fn reset(&mut self) {
-        for channel in 0..2 {
-            self.active[channel].copy_state_from(&self.pristine[channel]);
-        }
-        self.input = [[0.0; BLOCK]; 2];
-        self.output = [[0.0; BLOCK]; 2];
-        self.dry.fill(Frame::SILENT);
-        self.position = 0;
-        self.dry_position = 0;
-    }
-
-    fn inherit(&mut self, old: &Self) {
-        for channel in 0..2 {
-            self.active[channel].copy_state_from(&old.active[channel]);
-        }
-        self.input = old.input;
-        self.output = old.output;
-        self.dry.copy_from_slice(&old.dry[..]);
-        self.position = old.position;
-        self.dry_position = old.dry_position;
-    }
-
-    fn process(&mut self, sample: Frame) -> Processed {
-        let delayed = self.dry[self.dry_position];
-        self.dry[self.dry_position] = sample;
-        self.dry_position = (self.dry_position + 1) % RNNOISE_LATENCY;
-        let processed =
-            Frame::new(self.output[0][self.position] / 32768.0, self.output[1][self.position] / 32768.0);
-        self.input[0][self.position] = (clean(f64::from(sample.left)).clamp(-1.0, 1.0) * 32768.0) as f32;
-        self.input[1][self.position] = (clean(f64::from(sample.right)).clamp(-1.0, 1.0) * 32768.0) as f32;
-        self.position += 1;
-        if self.position == BLOCK {
-            self.position = 0;
-            for channel in 0..2 {
-                self.active[channel].process_frame(&mut self.output[channel], &self.input[channel]);
-            }
-        }
-        Processed { wet: processed, dry: delayed }
-    }
-}
-
-pub struct Denoise {
-    speex: SpeexDenoise,
-    neural: NeuralDenoise,
-    algorithm_mix: Smooth,
-    neural_mix: Smooth,
-    target_neural: bool,
-    warmup: u32,
+    mix: Smooth,
 }
 
 fn mix(a: Frame, b: Frame, amount: f64) -> Frame {
@@ -207,82 +46,64 @@ fn mix(a: Frame, b: Frame, amount: f64) -> Frame {
 
 impl Denoise {
     pub fn new() -> Self {
+        assert_eq!(RnNoise::FRAME_SIZE, BLOCK, "Unexpected RNNoise frame size.");
         Self {
-            speex: SpeexDenoise::new(),
-            neural: NeuralDenoise::new(),
-            algorithm_mix: Smooth::default(),
-            neural_mix: Smooth::default(),
-            target_neural: false,
-            warmup: 0,
+            active: [RnNoise::new(), RnNoise::new()],
+            pristine: [RnNoise::new(), RnNoise::new()],
+            input: [[0.0; BLOCK]; 2],
+            output: [[0.0; BLOCK]; 2],
+            dry: Box::new([Frame::SILENT; LATENCY]),
+            position: 0,
+            dry_position: 0,
+            mix: Smooth::default(),
         }
     }
 
-    pub fn configure(&mut self, setting: &DenoiserSettings, first: bool) {
-        let next = setting.algorithm == "rnnoise";
-        self.neural_mix.set(setting.rnnoise_mix);
-        self.speex.target_suppression = setting.suppression_db.round() as i32;
-        if first {
-            self.target_neural = next;
-            self.algorithm_mix.set(if next { 1.0 } else { 0.0 });
-            self.speex.suppression = self.speex.target_suppression;
-            self.speex.apply_suppression();
-        } else if self.target_neural != next {
-            self.target_neural = next;
-            if next && self.algorithm_mix.value == 0.0 && self.algorithm_mix.remaining == 0 {
-                // Warm the idle network for 100 ms before it becomes audible.
-                self.neural.reset();
-                self.warmup = 4800;
-            } else if next {
-                self.warmup = 0;
-                self.algorithm_mix.set(1.0);
-            } else {
-                self.warmup = 0;
-                self.algorithm_mix.set(0.0);
-            }
-        }
+    pub fn configure(&mut self, setting: &DenoiserSettings) {
+        self.mix.set(setting.rnnoise_mix);
     }
 
     pub fn reset(&mut self) {
-        self.speex.reset();
-        self.neural.reset();
-        self.algorithm_mix = Smooth::default();
-        self.neural_mix = Smooth::default();
-        self.target_neural = false;
-        self.warmup = 0;
+        for channel in 0..2 {
+            self.active[channel].copy_state_from(&self.pristine[channel]);
+        }
+        self.input = [[0.0; BLOCK]; 2];
+        self.output = [[0.0; BLOCK]; 2];
+        self.dry.fill(Frame::SILENT);
+        self.position = 0;
+        self.dry_position = 0;
+        self.mix = Smooth::default();
     }
 
     pub fn inherit(&mut self, old: &Self) {
-        self.speex.inherit(&old.speex);
-        self.neural.inherit(&old.neural);
-        self.algorithm_mix = old.algorithm_mix;
-        self.neural_mix = old.neural_mix;
-        self.target_neural = old.target_neural;
-        self.warmup = old.warmup;
+        for channel in 0..2 {
+            self.active[channel].copy_state_from(&old.active[channel]);
+        }
+        self.input = old.input;
+        self.output = old.output;
+        self.dry.copy_from_slice(&old.dry[..]);
+        self.position = old.position;
+        self.dry_position = old.dry_position;
+        self.mix = old.mix;
     }
 
     pub fn process(&mut self, sample: Frame) -> Processed {
-        // SpeexDSP keeps running while RNNoise is fully selected, for 0.385%
-        // of a core (`denoise_engine_cost`). Stopping it means restarting it
-        // on the way back, and its noise estimate takes 1.5 to 2.5 s to
-        // form: until then it suppresses less than the warm one this 10 ms
-        // return crossfade relies on.
-        let spectral = self.speex.process(sample);
-        let strength = self.neural_mix.next();
-        if !self.target_neural && self.algorithm_mix.value == 0.0 && self.algorithm_mix.remaining == 0 {
-            return spectral;
-        }
-        let cleaned = self.neural.process(sample);
-        if self.warmup != 0 {
-            self.warmup -= 1;
-            if self.warmup == 0 {
-                self.algorithm_mix.set(1.0);
+        let strength = self.mix.next();
+        let delayed = self.dry[self.dry_position];
+        self.dry[self.dry_position] = sample;
+        self.dry_position = (self.dry_position + 1) % LATENCY;
+        let cleaned =
+            Frame::new(self.output[0][self.position] / 32768.0, self.output[1][self.position] / 32768.0);
+        self.input[0][self.position] = (clean(f64::from(sample.left)).clamp(-1.0, 1.0) * 32768.0) as f32;
+        self.input[1][self.position] = (clean(f64::from(sample.right)).clamp(-1.0, 1.0) * 32768.0) as f32;
+        self.position += 1;
+        if self.position == BLOCK {
+            self.position = 0;
+            for channel in 0..2 {
+                self.active[channel].process_frame(&mut self.output[channel], &self.input[channel]);
             }
         }
-        let blend = self.algorithm_mix.next();
-        Processed {
-            wet: mix(spectral.wet, mix(cleaned.dry, cleaned.wet, strength), blend),
-            dry: mix(spectral.dry, cleaned.dry, blend),
-        }
+        Processed { wet: mix(delayed, cleaned, strength), dry: delayed }
     }
 }
 
@@ -292,21 +113,9 @@ impl Default for Denoise {
     }
 }
 
-impl std::fmt::Debug for SpeexDenoise {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpeexDenoise").field("suppression", &self.suppression).finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for NeuralDenoise {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NeuralDenoise").field("position", &self.position).finish_non_exhaustive()
-    }
-}
-
 impl std::fmt::Debug for Denoise {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Denoise").field("target_neural", &self.target_neural).finish_non_exhaustive()
+        f.debug_struct("Denoise").field("position", &self.position).finish_non_exhaustive()
     }
 }
 
@@ -321,47 +130,22 @@ mod tests {
         Frame::new(voice + noise * 0.02, voice * 0.9 + noise * 0.02)
     }
 
-    /// What settled RNNoise mode pays for keeping SpeexDSP warm
-    /// (RUST-REV-017). Run with
-    /// `cargo test -p vinemix-dsp --release --lib denoise_engine_cost -- --ignored --nocapture`.
     #[test]
-    #[ignore = "benchmark; prints timings"]
-    fn denoise_engine_cost() {
-        const FRAMES: usize = 48_000 * 10;
-        let time = |mut work: Box<dyn FnMut(Frame)>| {
-            let mut samples = Vec::new();
-            for _ in 0..5 {
-                let started = std::time::Instant::now();
-                for n in 0..FRAMES {
-                    work(signal(n));
-                }
-                samples.push(started.elapsed().as_secs_f64());
-            }
-            samples.sort_by(f64::total_cmp);
-            samples[2]
-        };
-        let mut speex = SpeexDenoise::new();
-        let speex_only = time(Box::new(move |frame| {
-            std::hint::black_box(speex.process(frame));
-        }));
-        let mut neural = NeuralDenoise::new();
-        let neural_only = time(Box::new(move |frame| {
-            std::hint::black_box(neural.process(frame));
-        }));
-        let both = |algorithm: &str| {
+    fn mix_blends_the_aligned_original_with_the_denoised_signal() {
+        let run = |amount: f64| {
             let mut denoise = Denoise::new();
-            denoise.configure(&DenoiserSettings { algorithm: algorithm.into(), ..DenoiserSettings::default() }, true);
-            time(Box::new(move |frame| {
-                std::hint::black_box(denoise.process(frame));
-            }))
+            denoise.configure(&DenoiserSettings { rnnoise_mix: amount });
+            (0..LATENCY * 4).map(|n| denoise.process(signal(n))).collect::<Vec<_>>()
         };
-        let (spectral_mode, neural_mode) = (both("speex"), both("rnnoise"));
-        let percent = |seconds: f64| seconds / 10.0 * 100.0;
-        println!("10 s of stereo audio, median of 5 (share of real time on one core):");
-        println!("  SpeexDSP engine alone      {:.3}%", percent(speex_only));
-        println!("  RNNoise engine alone       {:.3}%", percent(neural_only));
-        println!("  Denoiser node, SpeexDSP    {:.3}%", percent(spectral_mode));
-        println!("  Denoiser node, RNNoise     {:.3}%  (runs both engines)", percent(neural_mode));
-        println!("  SpeexDSP share of settled RNNoise mode: {:.1}%", speex_only / neural_mode * 100.0);
+        let (original, half, full) = (run(0.0), run(0.5), run(1.0));
+        for (n, frames) in original.iter().enumerate() {
+            let expected = if n < LATENCY { Frame::SILENT } else { signal(n - LATENCY) };
+            assert_eq!(frames.dry, expected, "dry frame {n} is the input delayed by the node latency");
+            assert_eq!(frames.wet, frames.dry, "Mix 0 passes the delayed original");
+        }
+        assert!(full.iter().skip(LATENCY).any(|f| f.wet != f.dry), "Mix 100% is the denoised signal");
+        for ((a, b), c) in original.iter().zip(&half).zip(&full) {
+            assert_eq!(b.wet, mix(a.wet, c.wet, 0.5));
+        }
     }
 }

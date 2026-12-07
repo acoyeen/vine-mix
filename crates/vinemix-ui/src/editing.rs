@@ -400,7 +400,7 @@ fn valid_shape(root: &Value) -> bool {
         }
         let nested: [(&str, &[&str], &[&str]); 9] = [
             ("ducking", &["thresholdDb", "amountDb", "attackMs", "releaseMs"], &["mode", "ratio"]),
-            ("denoiser", &["suppressionDb"], &["algorithm", "rnnoiseMix"]),
+            ("denoiser", &[], &["algorithm", "rnnoiseMix", "suppressionDb"]),
             ("deEsser", &["frequencyHz", "thresholdDb", "reductionDb"], &[]),
             ("plosive", &["frequencyHz", "thresholdDb", "reductionDb"], &[]),
             ("reverb", &["mix", "decaySeconds", "damping", "preDelayMs"], &[]),

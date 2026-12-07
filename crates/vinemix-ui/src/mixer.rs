@@ -607,7 +607,7 @@ impl MixerState {
         if !self.processing_load.available || !self.processing_load.addition_advised {
             return;
         }
-        let heavy = |node: &vinemix_model::config::GraphNode| node.kind == "denoiser" && node.denoiser.algorithm == "rnnoise";
+        let heavy = |node: &vinemix_model::config::GraphNode| node.kind == "denoiser";
         let added = self.desired.config.graph.nodes.iter().any(|node| heavy(node) && !before.nodes.iter().any(|old| old.id == node.id && heavy(old)));
         let now = self.seconds();
         if !added || now - self.processing_advised_at < 30.0 {

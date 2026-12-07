@@ -46,7 +46,6 @@ impl Cell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChoiceKey {
     CrossfadeCurve,
-    DenoiserAlgorithm,
     CompressorMode,
     DuckingMode,
 }
@@ -55,7 +54,6 @@ impl ChoiceKey {
     pub fn options(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::CrossfadeCurve => &[("equalPower", "Equal power"), ("linear", "Linear")],
-            Self::DenoiserAlgorithm => &[("speex", "SpeexDSP · 20 ms"), ("rnnoise", "RNNoise · 30 ms")],
             Self::CompressorMode => &[("compress", "Compress"), ("limit", "Limit")],
             Self::DuckingMode => &[("static", "Static ducking"), ("dynamic", "Dynamic ducking")],
         }
@@ -64,7 +62,6 @@ impl ChoiceKey {
     pub fn get(self, node: &GraphNode) -> &str {
         match self {
             Self::CrossfadeCurve => &node.crossfade_curve,
-            Self::DenoiserAlgorithm => &node.denoiser.algorithm,
             Self::CompressorMode => &node.compressor.mode,
             Self::DuckingMode => &node.ducking.mode,
         }
@@ -73,7 +70,6 @@ impl ChoiceKey {
     pub fn set(self, node: &mut GraphNode, value: &str) {
         match self {
             Self::CrossfadeCurve => node.crossfade_curve = value.into(),
-            Self::DenoiserAlgorithm => node.denoiser.algorithm = value.into(),
             Self::CompressorMode => node.compressor.mode = value.into(),
             Self::DuckingMode => node.ducking.mode = value.into(),
         }
@@ -82,7 +78,6 @@ impl ChoiceKey {
     pub fn name(self) -> &'static str {
         match self {
             Self::CrossfadeCurve => "Crossfade curve",
-            Self::DenoiserAlgorithm => "Denoiser algorithm",
             Self::CompressorMode => "Compressor mode",
             Self::DuckingMode => "Ducking mode",
         }
@@ -91,7 +86,6 @@ impl ChoiceKey {
     pub fn help(self, node: &GraphNode) -> String {
         match self {
             Self::CrossfadeCurve => "Fade curve\nEqual power suits different sources; Linear suits matching signals.".into(),
-            Self::DenoiserAlgorithm => "Algorithm\nSpeexDSP is lighter (20 ms delay). RNNoise is usually cleaner (30 ms).".into(),
             Self::CompressorMode => "Mode\nCompress reduces loud passages; Limit holds peaks under a ceiling.".into(),
             Self::DuckingMode => ducking_description(&node.ducking.mode),
         }
@@ -124,7 +118,7 @@ pub enum Item {
     Note(&'static str),
     /// 12 pt help line (Alignment Delay).
     Help(&'static str),
-    /// Denoiser delay line, chosen by algorithm.
+    /// Denoiser delay line.
     DenoiserDelay,
     Divider,
     /// A Row-variant dial (Level, tone bands).
@@ -190,7 +184,6 @@ fn effect_description(kind: &str, gate: bool, label: &str) -> String {
         ("stereoWidth", _) => "Sets stereo width. 0% is mono; 100% is unchanged.",
         ("stereoPan", _) => "Moves the signal from left (-1) through centre (0) to right (1).",
         ("crossfade", _) => "Blends inputs A and B. 0% is A only; 100% is B only.",
-        ("denoiser", "Reduction") => "Sets how strongly SpeexDSP reduces steady background noise.",
         ("denoiser", "Mix") => "Blends original and RNNoise audio. 0% is original; 100% is fully denoised.",
         ("deEsser", "Frequency") => "Sets the frequency of the harsh S and SH sounds to reduce.",
         ("deEsser", "Threshold") => "Sets the level above which harsh S and SH sounds are reduced.",
@@ -552,24 +545,8 @@ fn effects(node: &GraphNode, kind: &str, gate: bool, items: &mut Vec<Item>) {
         "stereoCombine" => b.item(Item::Note("Each input becomes one channel.\nAn empty side stays silent.")),
         "stereoSplit" => b.item(Item::Note("Each output is a mono signal.")),
         "denoiser" => {
-            b.item(Item::Caption("Algorithm"));
-            b.item(Item::Choice(ChoiceKey::DenoiserAlgorithm));
-            let spectral = Item::Group {
-                columns: 1,
-                cells: vec![Cell::Dial(e(
-                    "Reduction",
-                    0.0,
-                    40.0,
-                    1.0,
-                    "dB",
-                    |n| -n.denoiser.suppression_db,
-                    setter(|n, v| n.denoiser.suppression_db = -v),
-                    false,
-                    false,
-                    true,
-                ))],
-            };
-            let neural = Item::Group {
+            b.item(Item::Caption("RNNoise"));
+            b.item(Item::Group {
                 columns: 1,
                 cells: vec![Cell::Dial(e(
                     "Mix",
@@ -583,8 +560,7 @@ fn effects(node: &GraphNode, kind: &str, gate: bool, items: &mut Vec<Item>) {
                     false,
                     true,
                 ))],
-            };
-            b.item(Item::Alternatives(vec![vec![spectral], vec![neural]], |n| usize::from(n.denoiser.algorithm == "rnnoise")));
+            });
             b.item(Item::DenoiserDelay);
         }
         "deEsser" => {

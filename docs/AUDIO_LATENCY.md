@@ -63,7 +63,7 @@ buffers also contribute.
 
 ## Effects and monitoring
 
-The denoisers retain their measured node delay: Speex 20 ms, RNNoise 30 ms.
+The denoiser retains its measured node delay: RNNoise 30 ms.
 Bypass and zero neural mix preserve the time-aligned dry signal. Changing device
 timing does not remove those delays. EQ and dynamics retain their existing
 processing quality, control smoothing and no-lookahead behavior.

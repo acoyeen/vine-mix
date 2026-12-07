@@ -104,6 +104,9 @@ Type: files; Name: "{app}\licenses\dotnet-wpf-ThirdPartyNotices.txt"
 Type: files; Name: "{app}\licenses\nlohmann-json-LICENSE"
 Type: files; Name: "{app}\licenses\nlohmann-json-third-party-notices.txt"
 Type: files; Name: "{app}\licenses\winpthreads-COPYING.txt"
+; 0.6.3 removed SpeexDSP; RNNoise is the only denoiser.
+Type: files; Name: "{app}\licenses\SpeexDSP-COPYING.txt"
+Type: files; Name: "{app}\licenses\SpeexDSP-source-notices.txt"
 
 [UninstallDelete]
 Type: files; Name: "{app}\installation.ini"

@@ -208,7 +208,6 @@ pub fn new_id() -> String {
 pub fn new_node(kind: &str, x: f64, y: f64) -> GraphNode {
     let mut node = GraphNode::new(&new_id(), kind, kind_label(kind), x, y);
     node.device = DeviceBinding::default();
-    node.denoiser.algorithm = if kind == "denoiser" { "rnnoise".into() } else { "speex".into() };
     node.dynamics_ui_version = i32::from(kind == "compressor");
     node.expander.mode = if kind == "gate" { "gate".into() } else { "expander".into() };
     node.gain_db = if kind == "output" { -24.0 } else { 0.0 };
@@ -226,9 +225,6 @@ pub fn new_node(kind: &str, x: f64, y: f64) -> GraphNode {
 /// Resets sound controls, never identity, routing, placement or assignment.
 pub fn reset_node_settings(node: &mut GraphNode) {
     let mut defaults = new_node(&node.kind, node.x, node.y);
-    if node.kind == "denoiser" {
-        defaults.denoiser.algorithm = node.denoiser.algorithm.clone();
-    }
     if node.kind == "expander" && node.expander.mode == "gate" {
         defaults.expander.mode = "gate".into();
     }
@@ -462,11 +458,8 @@ pub fn validate(graph: &AudioGraph) -> String {
         {
             return "A mixing node contains an invalid setting.".into();
         }
-        let d = &node.denoiser;
         let (c, k, x) = (&node.compressor, &node.ducking, &node.expander);
-        let invalid = !in_range(d.suppression_db, -40.0, 0.0)
-            || !matches!(d.algorithm.as_str(), "speex" | "rnnoise")
-            || !in_range(d.rnnoise_mix, 0.0, 1.0)
+        let invalid = !in_range(node.denoiser.rnnoise_mix, 0.0, 1.0)
             || !in_range(node.de_esser.frequency_hz, 2000.0, 12000.0)
             || !in_range(node.de_esser.threshold_db, -60.0, 0.0)
             || !in_range(node.de_esser.reduction_db, 0.0, 24.0)
@@ -652,7 +645,7 @@ pub mod catalog {
             "expander" => "Gradually reduce quiet audio below the threshold. An optional Trigger input can detect a separate signal.",
             "gate" => "Reduce quiet audio with hold, range and hysteresis. An optional Trigger input can detect a separate signal.",
             "alignmentDelay" => "Delay one audio path by a precise number of milliseconds or samples to align it with another.",
-            "denoiser" => "Reduce background noise in speech with RNNoise or SpeexDSP. Adds a short processing delay, including when bypassed.",
+            "denoiser" => "Reduce background noise in speech with RNNoise. Adds a short processing delay, including when bypassed.",
             "plosive" => "Reduce low-frequency P and B thumps or microphone pops when they exceed a threshold.",
             "deEsser" => "Reduce harsh S and SH sounds when their high-frequency level exceeds a threshold.",
             "reverb" => "Add a room-like tail. Audio blends dry sound and reverb; the extra Wet output carries reverb alone, independent of Mix.",
@@ -695,7 +688,7 @@ pub mod catalog {
             "expander" => "Reduces quieter passages below the threshold.",
             "gate" => "Closes below the threshold to cut quiet sound.",
             "alignmentDelay" => "Delays one path to align it with another.",
-            "denoiser" => "Reduces background noise in speech. Adds 20 or 30 ms of delay.",
+            "denoiser" => "Reduces background noise in speech. Adds 30 ms of delay.",
             "plosive" => "Tames low P and B thumps.",
             "deEsser" => "Tames harsh S and SH sounds.",
             "reverb" => "Adds room-like decay. Wet carries the reverb alone.",

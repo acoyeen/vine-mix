@@ -150,11 +150,7 @@ fn variation(graph: &AudioGraph, step: usize) -> AudioGraph {
                 node.compressor.mode = if step % 3 == 2 { "limit".into() } else { "compress".into() };
             }
             "limiter" => node.compressor.ceiling_db = -3.0 - 0.5 * s,
-            "denoiser" => {
-                node.denoiser.suppression_db = -18.0 - 2.0 * s;
-                node.denoiser.algorithm = if flip { "rnnoise".into() } else { "speex".into() };
-                node.denoiser.rnnoise_mix = if flip { 0.6 } else { 1.0 };
-            }
+            "denoiser" => node.denoiser.rnnoise_mix = if flip { 0.6 } else { 1.0 },
             "deEsser" => node.de_esser.threshold_db = -40.0 + 3.0 * s,
             "plosive" => node.plosive.reduction_db = 6.0 + s,
             "expander" => {

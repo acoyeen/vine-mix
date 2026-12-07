@@ -193,16 +193,14 @@ pub struct AlignmentDelaySettings {
     pub samples: u32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DenoiserSettings {
-    pub suppression_db: f64,
-    pub algorithm: String,
     pub rnnoise_mix: f64,
 }
 
 impl Default for DenoiserSettings {
     fn default() -> Self {
-        Self { suppression_db: -18.0, algorithm: "speex".into(), rnnoise_mix: 1.0 }
+        Self { rnnoise_mix: 1.0 }
     }
 }
 
@@ -600,13 +598,12 @@ fn read_alignment_delay(value: &Value) -> Result<AlignmentDelaySettings, ModelEr
     Ok(AlignmentDelaySettings { samples })
 }
 
+/// RNNoise is the only denoiser since 0.6.3. A saved `algorithm` (SpeexDSP
+/// or RNNoise) and SpeexDSP's `suppressionDb` are ignored, so every
+/// Denoiser loads as RNNoise with its saved Mix.
 fn read_denoiser(value: &Value) -> Result<DenoiserSettings, ModelError> {
     let d = DenoiserSettings::default();
-    Ok(DenoiserSettings {
-        suppression_db: json::value_f64(value, "suppressionDb", d.suppression_db)?,
-        algorithm: json::value_string(value, "algorithm", &d.algorithm)?,
-        rnnoise_mix: json::value_f64(value, "rnnoiseMix", d.rnnoise_mix)?,
-    })
+    Ok(DenoiserSettings { rnnoise_mix: json::value_f64(value, "rnnoiseMix", d.rnnoise_mix)? })
 }
 
 fn read_de_esser(value: &Value) -> Result<DeEsserSettings, ModelError> {
@@ -968,11 +965,9 @@ pub fn node_json(node: &GraphNode) -> Value {
         .set("alignmentDelay", ObjectBuilder::new().set("samples", node.alignment_delay.samples).build())
         .set(
             "denoiser",
-            ObjectBuilder::new()
-                .set_f64("suppressionDb", node.denoiser.suppression_db)
-                .set("algorithm", node.denoiser.algorithm.as_str())
-                .set_f64("rnnoiseMix", node.denoiser.rnnoise_mix)
-                .build(),
+            // 0.6.2 and earlier read a missing algorithm as SpeexDSP. Naming
+            // RNNoise keeps a rolled-back or downgraded install on it.
+            ObjectBuilder::new().set("algorithm", "rnnoise").set_f64("rnnoiseMix", node.denoiser.rnnoise_mix).build(),
         )
         .set(
             "deEsser",
@@ -1158,6 +1153,18 @@ mod tests {
         assert_eq!(saved.get("direct"), Some(&json!(true)));
         assert_eq!(read_node(&saved).unwrap(), node);
         assert!(read_node(&json!({"id": "out", "kind": "output", "direct": "yes"})).is_err());
+    }
+
+    /// A SpeexDSP Denoiser saved by 0.6.2 or earlier loads as RNNoise with its
+    /// Mix, and is saved with the algorithm those versions will read back.
+    #[test]
+    fn speex_denoisers_load_as_rnnoise() {
+        let legacy = json!({"id": "dn", "kind": "denoiser", "denoiser": {"suppressionDb": -32.0, "algorithm": "speex", "rnnoiseMix": 0.4}});
+        let node = read_node(&legacy).unwrap();
+        assert_eq!(node.denoiser, DenoiserSettings { rnnoise_mix: 0.4 });
+        assert_eq!(read_node(&json!({"denoiser": {"algorithm": "something-else", "suppressionDb": -90}})).unwrap().denoiser, DenoiserSettings::default());
+        assert_eq!(node_json(&node)["denoiser"], json!({"algorithm": "rnnoise", "rnnoiseMix": 0.4}));
+        assert!(read_node(&json!({"denoiser": {"rnnoiseMix": "0.4"}})).is_err());
     }
 
     #[test]

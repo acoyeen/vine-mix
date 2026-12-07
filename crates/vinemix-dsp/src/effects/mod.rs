@@ -50,20 +50,6 @@ enum Engine {
     Band(BandReduction),
 }
 
-/// Copyable image of [`DenoiserSettings`]: the validated algorithm name is
-/// reduced to a flag so storing a node's settings never touches the heap.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DenoiserKey {
-    suppression_db: f64,
-    neural: bool,
-    rnnoise_mix: f64,
-}
-
-impl DenoiserKey {
-    fn of(s: &DenoiserSettings) -> Self {
-        Self { suppression_db: s.suppression_db, neural: s.algorithm == "rnnoise", rnnoise_mix: s.rnnoise_mix }
-    }
-}
 
 /// Copyable image of [`ExpanderSettings`] (mode name reduced to a flag).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -100,7 +86,7 @@ impl ExpanderKey {
 /// names, so the flags carry the same information as the strings.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Settings {
-    denoiser: DenoiserKey,
+    denoiser: DenoiserSettings,
     de_esser: DeEsserSettings,
     plosive: PlosiveSettings,
     reverb: ReverbSettings,
@@ -114,7 +100,7 @@ struct Settings {
 impl Settings {
     fn of(node: &PlanNode) -> Self {
         Self {
-            denoiser: DenoiserKey::of(&node.denoiser),
+            denoiser: node.denoiser,
             de_esser: node.de_esser,
             plosive: node.plosive,
             reverb: node.reverb,
@@ -146,10 +132,9 @@ impl AdvancedEffect {
     }
 
     /// Processing latency in frames, for alignment and display.
-    pub fn latency_frames(kind: GraphKind, algorithm: &str) -> u32 {
+    pub fn latency_frames(kind: GraphKind) -> u32 {
         match kind {
-            GraphKind::Denoiser if algorithm == "rnnoise" => 1440,
-            GraphKind::Denoiser => 960,
+            GraphKind::Denoiser => denoise::LATENCY as u32,
             _ => 0,
         }
     }
@@ -182,7 +167,6 @@ impl AdvancedEffect {
         if self.configured && self.settings == settings {
             return;
         }
-        let first = !self.configured;
         self.settings = settings;
         self.configured = true;
         match &mut self.engine {
@@ -190,7 +174,7 @@ impl AdvancedEffect {
             Engine::AlignmentDelay(delay) => delay.configure(node.alignment_delay.samples),
             Engine::Echo(echo) => echo.configure(&node.echo),
             Engine::Distortion(distortion) => distortion.configure(&node.saturation),
-            Engine::Denoise(denoise) => denoise.configure(&node.denoiser, first),
+            Engine::Denoise(denoise) => denoise.configure(&node.denoiser),
             Engine::VoiceColor(voice) => voice.configure(&node.voice_contour),
             Engine::Reverb(reverb) => reverb.configure(&node.reverb),
             Engine::Band(band) => {

@@ -365,12 +365,11 @@ and device/app assignment. Resetting an output restores its safe muted default.
 The denoiser reduces steady noise, the de-esser controls loud high-frequency
 consonants, the plosive remover controls low-frequency bursts, and reverb adds a
 stereo room tail. See [the effect research and limitations](EFFECTS_RESEARCH.md)
-and [the measured EQ analyzer](EQ_SPECTRUM_ANALYZER.md). The Denoiser node's
-**Algorithm** dropdown offers **SpeexDSP** (Reduction, 0–40 dB) and **RNNoise**
-(Mix, 0–100%). New denoiser nodes start with RNNoise at 100% Mix. Saved and
-pasted nodes keep their chosen algorithm; older nodes without an algorithm
-setting keep SpeexDSP. Reset keeps the chosen algorithm. Both run locally; RNNoise's model
-is embedded. Denoising adds **20 ms with SpeexDSP / 30 ms with RNNoise**,
+and [the measured EQ analyzer](EQ_SPECTRUM_ANALYZER.md). The Denoiser node uses
+**RNNoise**, with a **Mix** from the original sound (0%) to fully denoised (100%).
+New denoiser nodes start at 100% Mix, and Reset restores it. Nodes saved with
+SpeexDSP by VineMix 0.6.2 or earlier open as RNNoise and keep their Mix. RNNoise
+runs locally and its model is embedded. Denoising adds **30 ms**,
 including while bypassed so toggling stays aligned. Parallel paths are not
 automatically delay-compensated; mixing untreated and denoised copies can colour
 the sound. New nodes are not connected automatically.
@@ -484,7 +483,7 @@ timing and the limitations of sample-peak limiting.
 The Shure MV7+'s **Real-time Denoiser runs inside the microphone**. Configure it
 in MOTIV Mix and select the physical MV7+ USB input here to receive its processed
 audio. The mixer cannot read or toggle that hardware setting, and its own
-SpeexDSP / RNNoise Denoiser node is separate. No Shure software algorithm is bundled.
+RNNoise Denoiser node is separate. No Shure software algorithm is bundled.
 See [Shure denoiser setup and research](SHURE_DENOISER.md) for the supported
 USB path, persistence evidence, and the later listening comparison.
 
@@ -587,9 +586,9 @@ parameter Undo/Redo, selection, copy, search, pan and zoom remain available.
 Hiding and reopening the window preserves the lock; a new app session starts
 unlocked. The lock does not change the saved graph.
 
-The denoiser dropdown shows **SpeexDSP · 20 ms** and **RNNoise · 30 ms**. These
-are VineMix's node delays, including bypass. They do not describe complete system
-latency or CPU cost; perceived cleanup quality depends on the voice and noise.
+The Denoiser node shows **Delay · 30 ms, including bypass**. This is VineMix's
+node delay. It does not describe complete system latency or CPU cost; perceived
+cleanup quality depends on the voice and noise.
 
 **Settings → What's new?**, immediately below **Help & shortcuts**, opens curated
 bundled highlights. After an update the notice waits for a healthy, visible, active workspace without an

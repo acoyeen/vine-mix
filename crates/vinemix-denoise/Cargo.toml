@@ -1,6 +1,6 @@
 [package]
 name = "vinemix-denoise"
-description = "SpeexDSP preprocessor and RNNoise v0.2 denoisers, ported to Rust with cloneable state."
+description = "RNNoise v0.2 denoiser, ported to Rust with cloneable state."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

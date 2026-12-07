@@ -133,15 +133,11 @@ fn reverb_only() -> AudioGraph {
     AudioGraph { nodes, edges, ..AudioGraph::default() }
 }
 
-/// Every parameter family changed at once, including both mode switches.
+/// Every parameter family changed at once.
 fn edited(mut graph: AudioGraph) -> AudioGraph {
     for node in &mut graph.nodes {
         match node.kind.as_str() {
-            "denoiser" => {
-                node.denoiser.algorithm = "rnnoise".into();
-                node.denoiser.suppression_db = -30.0;
-                node.denoiser.rnnoise_mix = 0.5;
-            }
+            "denoiser" => node.denoiser.rnnoise_mix = 0.5,
             "deEsser" => node.de_esser.threshold_db = -35.0,
             "plosive" => node.plosive.threshold_db = -35.0,
             "expander" => node.expander.threshold_db = -55.0,

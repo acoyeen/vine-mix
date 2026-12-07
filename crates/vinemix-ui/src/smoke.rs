@@ -45,7 +45,6 @@ fn checks(mixer: &MixerState) -> bool {
         && graph.nodes.iter().filter(|n| n.kind == "output").count() == 1
         && graph.nodes.iter().find(|n| n.kind == "output").is_some_and(|n| n.gain_db == -24.0)
         && graph.nodes.iter().filter(|n| n.kind == "denoiser").count() == 1
-        && graph.nodes.iter().find(|n| n.kind == "denoiser").is_some_and(|n| n.denoiser.algorithm == "rnnoise")
         && unassigned("microphone")
         && unassigned("output")
         && crate::ui::about::notice_text("LICENSE").is_some_and(|t| t.contains("Copyright (c) 2026 acoyeen (VineMix, https://vinemix.app)"))

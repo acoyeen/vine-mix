@@ -1,11 +1,10 @@
 {
   "description": "What a qualifying run of scripts/verify-rust.ps1 must exercise. Keys are <package>/<lib|bin|test>/<target>. 'passed' is an exact count (used for the C/C++ parity comparisons, which must never shrink unnoticed); 'minimumPassed' is a floor, so adding tests needs no change here but losing them does. 'ignored' names every test the suite is allowed to skip: benchmarks, diagnostics, Windows-only clipboard and live inventory checks run separately, and the two cross-language update tests that the script runs separately against the 0.5 C# serializer. A suite that is missing, unlisted, failing, short of its count, or skipping anything not named here fails qualification. Update this file in the same change that adds, removes or renames tests; `scripts/verify-rust.ps1 -PrintObserved` prints the current tree as a starting point.",
   "suites": {
-    "vinemix-denoise/lib/vinemix_denoise": { "minimumPassed": 9 },
+    "vinemix-denoise/lib/vinemix_denoise": { "minimumPassed": 5 },
     "vinemix-dsp/lib/vinemix_dsp": {
-      "minimumPassed": 33,
+      "minimumPassed": 34,
       "ignored": [
-        "effects::denoise::tests::denoise_engine_cost",
         "effects::dynamics::tests::expander_cost",
         "spectrum::tests::spectrum_read_cost"
       ]
@@ -26,12 +25,12 @@
     "vinemix-engine/test/snapshot_gating": { "minimumPassed": 2, "ignored": ["inventory_churn", "polling_cost"] },
     "vinemix-ipc/lib/vinemix_ipc": { "minimumPassed": 0 },
     "vinemix-model/lib/vinemix_model": {
-      "minimumPassed": 41,
+      "minimumPassed": 42,
       "ignored": ["distortion::tests::makeup_table", "voice::tests::contour_table"]
     },
     "vinemix-oracle/lib/vinemix_oracle": { "minimumPassed": 0 },
     "vinemix-oracle/test/availability": { "passed": 1 },
-    "vinemix-oracle/test/denoise_parity": { "passed": 3, "ignored": ["denoise_benchmark"] },
+    "vinemix-oracle/test/denoise_parity": { "passed": 1, "ignored": ["denoise_benchmark"] },
     "vinemix-oracle/test/graph_parity": { "passed": 6, "ignored": ["processing_benchmark"] },
     "vinemix-oracle/test/resampler_parity": { "passed": 3 },
     "vinemix-platform/lib/vinemix_platform": { "minimumPassed": 3 },

@@ -65,7 +65,7 @@ fn effects_chain() -> AudioGraph {
     compressor.compressor.makeup_db = 6.0;
     compressor.dynamics_ui_version = 1;
     let mut denoiser = node("dn", "denoiser");
-    denoiser.denoiser.suppression_db = -25.0;
+    denoiser.denoiser.rnnoise_mix = 0.7;
     let mut de_esser = node("de", "deEsser");
     de_esser.de_esser.threshold_db = -40.0;
     let mut plosive = node("pl", "plosive");
@@ -309,8 +309,6 @@ fn live_edits_match_reference() {
         pair.run(40, false);
         pair.edit(|g| g.nodes[4].compressor.mode = "limit".into(), mode);
         pair.run(40, false);
-        pair.edit(|g| g.nodes[5].denoiser.algorithm = "rnnoise".into(), mode); // warm-up path
-        pair.run(120, false);
         pair.edit(|g| g.nodes[5].denoiser.rnnoise_mix = 0.4, mode);
         pair.run(40, false);
         pair.edit(|g| g.nodes[12].echo.time_ms = 120.0, mode); // echo restart
@@ -406,8 +404,7 @@ fn voice_chain() -> AudioGraph {
     let mic = node("mic", "microphone");
     let mut high_pass = node("hp", "highPass");
     high_pass.eq_bands = vec![EqBand::new("highPass", true, 80.0, 0.0, vinemix_model::config::BUTTERWORTH_Q, 0.0)];
-    let mut denoiser = node("dn", "denoiser");
-    denoiser.denoiser.algorithm = "rnnoise".into();
+    let denoiser = node("dn", "denoiser");
     let ex = node("ex", "expander");
     let mut comp = node("comp", "compressor");
     comp.dynamics_ui_version = 1;

@@ -12,7 +12,6 @@ packaging and update guidance is in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md)
 | Component | Use | Licence and included notices |
 |---|---|---|
 | [libsamplerate 0.2.2](https://github.com/libsndfile/libsamplerate/tree/0.2.2) | Streaming resampling (a Rust translation of the pinned sources and coefficient tables) | BSD-2-Clause; `licenses/libsamplerate-LICENSE` and `libsamplerate-source-notices.txt` |
-| [SpeexDSP 1.2.1](https://downloads.xiph.org/releases/speex/) | Spectral noise suppression (a Rust translation of the pinned preprocessor and FFT sources) | BSD-3-Clause and source-file BSD notices; `licenses/SpeexDSP-COPYING.txt` and `SpeexDSP-source-notices.txt` |
 | [RNNoise v0.2](https://github.com/xiph/rnnoise/tree/v0.2) and matching default model `0b50c45` | Neural noise suppression (a Rust translation of the pinned sources with the model tables generated from them) | BSD-3-Clause and source-file BSD notices; `licenses/RNNoise-COPYING.txt` and `RNNoise-source-notices.txt` |
 | [IBM Plex](https://github.com/IBM/plex/tree/71f558992315a12ca1f06a2215d57962a1992162): Sans 3.005 Regular, Medium and SemiBold; Mono 2.005 Regular | Embedded interface typography and numeric readouts | SIL Open Font License 1.1; `licenses/IBM-Plex-OFL.txt` and `Assets/Fonts/IBM-Plex-LICENSE.txt`; [asset provenance](docs/IBM_PLEX_FONTS.md) |
 | Rust standard library (Rust 1.99.1) and the crates listed in `licenses/Rust-crates.txt`, including egui/eframe, the `windows` bindings and serde | Application runtime, interface toolkit, Windows bindings and data formats | Each crate's own licence (mostly MIT or Apache-2.0); `licenses/Rust-crates.txt` reproduces every licence text and copyright notice those crates publish, including the fonts egui embeds as glyph fallbacks (Hack, Ubuntu, Noto Emoji and emoji-icon-font terms). The crates that publish no licence file of their own (the egui and eframe family, AccessKit and `profiling`) are used under Apache-2.0, which their manifests offer, and its text is reproduced in their entries. The AccessKit entries also include the upstream notice for Chromium-derived code |
@@ -20,8 +19,8 @@ packaging and update guidance is in [docs/DISTRIBUTION.md](docs/DISTRIBUTION.md)
 
 The source-file notice collections preserve additional authors and licence
 variants from the actual compiled vendor sources and headers. In particular,
-upstream root `COPYING` files alone do not list every RNNoise or SpeexDSP author.
-The Rust translations of libsamplerate, SpeexDSP and RNNoise are verified
+upstream root `COPYING` files alone do not list every RNNoise author.
+The Rust translations of libsamplerate and RNNoise are verified
 bit-exact against the pinned upstream sources and keep their BSD notices.
 Compilers, the Rust toolchain, training datasets, training checkpoints and
 virtual audio drivers are not included in the application package.
@@ -36,15 +35,6 @@ application source. The forest-green split VM symbol is VineMix's application
 branding; the use of IBM Plex does not imply IBM's endorsement.
 
 ### Pinned denoiser provenance
-
-SpeexDSP source:
-`https://downloads.xiph.org/releases/speex/speexdsp-1.2.1.tar.gz`.
-SHA-256: `8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d`.
-The application translates the upstream preprocessor, FFT and filter-bank
-sources to Rust (`crates/vinemix-denoise`); echo cancellation is not included.
-State copying is an ordinary Rust clone of that state. The pinned C sources are
-compiled only by the offline verification crate (`crates/vinemix-oracle`), which
-proves the translation bit-exact; they are not part of the application.
 
 RNNoise source: `https://codeload.github.com/xiph/rnnoise/tar.gz/refs/tags/v0.2`.
 SHA-256: `e4a17eb1493b7551f9f7781d2acc67b8847d6ed7c4b64db0fd62c017021ae1ec`.
@@ -69,10 +59,9 @@ Copyright (c) Microsoft Corporation. The sample repository's complete MIT notice
 is preserved in `licenses/Microsoft-Windows-classic-samples-LICENSE.txt` as an
 acknowledgement of this implementation reference.
 
-VineMix's `native/src/process_capture.cpp` implements its own discovery,
-callback lifetime, interruptible capture worker, queues and recovery. The local
-`ProcessActivationParams` declaration represents the documented Windows ABI's
-values and layout because the build's MinGW headers lack that declaration. The
+VineMix's `crates/vinemix-wasapi/src/process.rs` implements its own discovery,
+callback lifetime, interruptible capture worker, queues and recovery. It uses
+the `windows` crate's declarations of the documented Windows ABI. The
 Microsoft SDK header itself is not redistributed. The sample's MIT licence does
 not purport to relicense Microsoft's SDK headers; the
 [win32metadata licence disclaimer](https://github.com/microsoft/win32metadata/blob/main/LICENSE)
@@ -84,7 +73,7 @@ The EQ calculations and response display implement the formulae described in
 Robert Bristow-Johnson's **Audio EQ Cookbook**, adapted for W3C by Raymond Toy.
 Source: [W3C Working Group Note, 8 June 2021](https://www.w3.org/TR/2021/NOTE-audio-eq-cookbook-20210608/).
 Copyright (c) 2021 W3C (MIT, ERCIM, Keio, Beihang).
-The implementation adapts these formulae to C++/C#, parameter bounds,
+The implementation adapts these formulae to Rust, parameter bounds,
 normalization and the application's response display. The W3C Software and
 Document License 2015 notice is in
 `licenses/W3C-Audio-EQ-Cookbook-NOTICE.txt`.

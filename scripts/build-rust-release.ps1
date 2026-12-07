@@ -153,8 +153,8 @@ try {
 $built = Join-Path $targetDirectory ($target + '\release')
 
 # Notices shipped with every distribution (Rust build allowlist).
-$licenseNames = @('IBM-Plex-OFL.txt', 'libsamplerate-LICENSE', 'libsamplerate-source-notices.txt', 'SpeexDSP-COPYING.txt',
-    'SpeexDSP-source-notices.txt', 'RNNoise-COPYING.txt', 'RNNoise-source-notices.txt', 'LLVM-runtime-LICENSE.txt',
+$licenseNames = @('IBM-Plex-OFL.txt', 'libsamplerate-LICENSE', 'libsamplerate-source-notices.txt',
+    'RNNoise-COPYING.txt', 'RNNoise-source-notices.txt', 'LLVM-runtime-LICENSE.txt',
     'MinGW-w64-COPYING.txt', 'MinGW-runtime-COPYING.txt', 'W3C-Audio-EQ-Cookbook-NOTICE.txt',
     'Microsoft-Windows-classic-samples-LICENSE.txt', 'Rust-crates.txt')
 function Copy-Notices([string]$Destination) {

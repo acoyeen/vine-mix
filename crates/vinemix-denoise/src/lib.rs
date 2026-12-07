@@ -1,20 +1,15 @@
-//! Noise suppression for VineMix, entirely in Rust.
+//! Noise suppression for VineMix, entirely in Rust: [`RnNoise`], RNNoise
+//! v0.2 with the upstream `0b50c45` model.
 //!
-//! * [`SpeexPreprocessor`]: SpeexDSP 1.2.1's spectral noise suppressor
-//!   (floating-point build, smallft FFT).
-//! * [`RnNoise`]: RNNoise v0.2 with the upstream `0b50c45` model.
-//!
-//! Both are faithful ports of the pinned C libraries the 0.5 engine linked,
-//! verified sample-for-sample against them by the reference tests in
-//! `tests/`. All state is allocated by the constructors; processing and
-//! state copies never allocate.
+//! It is a faithful port of the pinned C library the 0.5 engine linked,
+//! verified sample-for-sample against it by the reference tests in
+//! `vinemix-oracle`. All state is allocated by the constructor; processing
+//! and state copies never allocate.
 
-// The ports keep the C libraries' literal constants (twiddles, 2*pi, 1/sqrt 2)
-// so their output stays bit-exact with the references.
+// The port keeps the C library's literal constants (twiddles, 2*pi, 1/sqrt 2)
+// so its output stays bit-exact with the reference.
 #![allow(clippy::approx_constant, clippy::excessive_precision)]
 
 pub mod rnnoise;
-pub mod speex;
 
 pub use rnnoise::{Kernel, RnNoise};
-pub use speex::SpeexPreprocessor;

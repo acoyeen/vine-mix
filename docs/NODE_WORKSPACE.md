@@ -338,7 +338,7 @@ and screen-space snapping remain unchanged.
 | Expander | Gradual reduction of quiet sound; five dials: threshold, ratio, range, attack and release; no mode selector; bypass |
 | Gate | Open/close attenuation below threshold; six dials: threshold, hysteresis, range, attack, hold and release; no mode selector; bypass |
 | Alignment Delay | One exact stereo delay, edited in milliseconds or samples; 0–96,000 samples / 0–2 seconds at 48 kHz; bypass |
-| Denoiser | Algorithm dropdown: SpeexDSP with Reduction, or RNNoise with Mix; adds 20 / 30 ms respectively, including bypass |
+| Denoiser | RNNoise with Mix; adds 30 ms, including bypass |
 | De-esser | Stereo-linked dynamic high-band reduction for loud sibilants; frequency, threshold and maximum reduction |
 | Plosive remover | Dynamic low-band reduction for bass bursts such as microphone pops; cutoff, threshold and maximum reduction |
 | Reverb | Stereo room tail; wet/dry mix, decay, damping and pre-delay |
@@ -610,14 +610,11 @@ band reading is shelf attenuation, not a change to the whole signal's loudness;
 Frequency is the shelf midpoint. Saved settings are never automatically tuned.
 See [the de-esser quality audit](DEESSER_QUALITY_AUDIT.md) for measured behavior.
 
-Denoising adds 960 frames / **20 ms for SpeexDSP**, or 1440 frames / **30 ms for
-RNNoise**, at 48 kHz. Choose either in the node's **Algorithm** dropdown. SpeexDSP
-exposes Reduction in dB; RNNoise exposes Mix from original (0%) to fully denoised
-(100%). New nodes start with RNNoise at 100% Mix. Each algorithm retains its own
-setting when switching. Saved and pasted nodes retain their selected algorithm;
-older nodes without an algorithm setting keep SpeexDSP. Reset restores both
-processors' controls while keeping the selected algorithm. Both are local speech processors and may alter humming
-or singing. Its dry bypass path carries the
+Denoising adds 1440 frames / **30 ms** at 48 kHz. The Denoiser uses RNNoise, with
+Mix from original (0%) to fully denoised (100%). New nodes start at 100% Mix, and
+Reset restores it. Nodes saved with SpeexDSP by VineMix 0.6.2 or earlier, or
+pasted from it, load as RNNoise and keep their Mix. RNNoise is a local speech
+processor and may alter humming or singing. Its dry bypass path carries the
 same delay to avoid a time jump when toggling. There is no automatic compensation
 between separate graph branches: combining a direct copy with a denoised copy
 can create comb filtering. Other effect paths retain their documented direct

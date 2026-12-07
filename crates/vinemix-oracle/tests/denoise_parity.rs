@@ -1,12 +1,10 @@
-//! The Rust SpeexDSP and RNNoise ports against the pinned C libraries, built
-//! exactly as the 0.5 engine built them. Outputs must match bit for bit.
+//! The Rust RNNoise port against the pinned C library, built exactly as the 0.5
+//! engine built it. Outputs must match bit for bit.
 
 #![cfg(oracle_available)]
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
-
-use vinemix_denoise::{Kernel, RnNoise, SpeexPreprocessor};
+use vinemix_denoise::{Kernel, RnNoise};
 use vinemix_oracle::ffi;
 
 /// Deterministic test programme: noise floor, voiced tone bursts, silence,
@@ -25,38 +23,6 @@ fn programme(frame: usize, n: usize, seed: &mut u32) -> f32 {
         _ => 0.05 * (2.0 * std::f32::consts::PI * 90.0 * t).sin(),
     };
     if section == 2 && frame % 40 > 20 { 0.0 } else { voice + noise }
-}
-
-#[test]
-fn speex_matches_reference_bit_for_bit() {
-    // SAFETY: plain C API, state owned for the test's duration.
-    unsafe {
-        let reference = ffi::speex_preprocess_state_init(480, 48_000);
-        let mut off = 0i32;
-        ffi::speex_preprocess_ctl(reference, ffi::SPEEX_PREPROCESS_SET_AGC, (&raw mut off).cast::<c_void>());
-        ffi::speex_preprocess_ctl(reference, ffi::SPEEX_PREPROCESS_SET_DEREVERB, (&raw mut off).cast::<c_void>());
-        let mut port = SpeexPreprocessor::new(480, 48_000);
-        let mut seed = 99u32;
-        let mut compared = 0usize;
-        for frame in 0..2400 {
-            // Live suppression edits, as the engine performs them.
-            let mut suppress = -18 - ((frame / 300) as i32 % 4) * 7;
-            ffi::speex_preprocess_ctl(reference, ffi::SPEEX_PREPROCESS_SET_NOISE_SUPPRESS, (&raw mut suppress).cast::<c_void>());
-            port.set_noise_suppress(suppress);
-            let mut block = [0i16; 480];
-            for (n, sample) in block.iter_mut().enumerate() {
-                let value = programme(frame, n, &mut seed).clamp(-1.0, 32767.0 / 32768.0);
-                *sample = (value * 32768.0).round() as i16;
-            }
-            let mut expected = block;
-            ffi::speex_preprocess_run(reference, expected.as_mut_ptr());
-            port.run(&mut block);
-            assert_eq!(block, expected, "frame {frame}");
-            compared += 480;
-        }
-        assert_eq!(compared, 2400 * 480);
-        ffi::speex_preprocess_state_destroy(reference);
-    }
 }
 
 fn rnnoise_parity(kernel: Kernel) {
@@ -103,32 +69,7 @@ fn rnnoise_matches_reference_bit_for_bit() {
     }
 }
 
-#[test]
-fn speex_state_copy_continues_like_the_original() {
-    let mut a = SpeexPreprocessor::new(480, 48_000);
-    let mut seed = 3u32;
-    for frame in 0..50 {
-        let mut block = [0i16; 480];
-        for (n, sample) in block.iter_mut().enumerate() {
-            *sample = (programme(frame, n, &mut seed) * 20_000.0) as i16;
-        }
-        a.run(&mut block);
-    }
-    let mut b = SpeexPreprocessor::new(480, 48_000);
-    b.copy_state_from(&a);
-    for frame in 50..80 {
-        let mut x = [0i16; 480];
-        for (n, sample) in x.iter_mut().enumerate() {
-            *sample = (programme(frame, n, &mut seed) * 20_000.0) as i16;
-        }
-        let mut y = x;
-        a.run(&mut x);
-        b.run(&mut y);
-        assert_eq!(x, y);
-    }
-}
-
-/// RNNoise and Speex alone: the port against the pinned C libraries
+/// RNNoise alone: the port against the pinned C library
 /// (`cargo test -p vinemix-oracle --release --test denoise_parity -- --ignored --nocapture`).
 #[test]
 #[ignore = "benchmark"]

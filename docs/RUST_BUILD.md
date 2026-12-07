@@ -13,7 +13,7 @@ behaviour.
 | `vinemix-model` | Configuration schema, defaults, validation, graph compilation, device identity rules |
 | `vinemix-rt` | Realtime primitives: frames, queues, timing policy |
 | `vinemix-dsp` | Graph processor and effects |
-| `vinemix-denoise`, `vinemix-resample` | Rust translations of the pinned SpeexDSP, RNNoise and libsamplerate sources |
+| `vinemix-denoise`, `vinemix-resample` | Rust translations of the pinned RNNoise and libsamplerate sources |
 | `vinemix-wasapi` | Windows audio devices, process capture, device catalog |
 | `vinemix-engine` | `VineMix.Engine.exe`: mixer thread, configuration store, control pipe |
 | `vinemix-ui` | `VineMix.exe`: the egui desktop, update client and worker |

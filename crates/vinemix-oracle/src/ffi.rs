@@ -22,11 +22,6 @@ unsafe extern "C" {
     pub fn am_oracle_signal_channels(handle: *mut c_void, capture: *const c_int, out: *mut c_int) -> c_int;
     pub fn am_oracle_validate(graph_json: *const c_char, error: *mut c_char, error_length: c_int);
 
-    pub fn speex_preprocess_state_init(frame_size: c_int, sampling_rate: c_int) -> *mut c_void;
-    pub fn speex_preprocess_state_destroy(state: *mut c_void);
-    pub fn speex_preprocess_run(state: *mut c_void, x: *mut i16) -> c_int;
-    pub fn speex_preprocess_ctl(state: *mut c_void, request: c_int, value: *mut c_void) -> c_int;
-
     pub fn rnnoise_create(model: *mut c_void) -> *mut c_void;
     pub fn am_oracle_rnnoise_create_baseline() -> *mut c_void;
     pub fn rnnoise_destroy(state: *mut c_void);
@@ -54,11 +49,6 @@ pub struct SrcData {
 }
 
 pub const SRC_SINC_FASTEST: c_int = 2;
-
-pub const SPEEX_PREPROCESS_SET_DENOISE: c_int = 0;
-pub const SPEEX_PREPROCESS_SET_AGC: c_int = 2;
-pub const SPEEX_PREPROCESS_SET_DEREVERB: c_int = 8;
-pub const SPEEX_PREPROCESS_SET_NOISE_SUPPRESS: c_int = 18;
 
 /// Safe owner of a reference graph processor.
 #[derive(Debug)]

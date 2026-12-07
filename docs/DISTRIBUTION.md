@@ -59,7 +59,7 @@ compiled sources have additional notices beyond their project's root licence.
 The package should keep them together even though dependencies are statically
 linked or embedded inside a single executable.
 
-The checked-in notices correspond to libsamplerate 0.2.2, SpeexDSP 1.2.1,
+The checked-in notices correspond to libsamplerate 0.2.2,
 RNNoise v0.2/default model `0b50c45`, nlohmann/json 3.12.0, IBM Plex Sans 3.005
 and Mono 2.005, the retained Inter 4.1 assets,
 LLVM-MinGW 20261006 and the .NET 10.0.13 runtime packages. The .NET runtime

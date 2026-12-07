@@ -1138,8 +1138,7 @@ impl ItemCtx<'_, '_> {
             }
             Item::DenoiserDelay => {
                 let r = self.screen(rect);
-                let text = if node.denoiser.algorithm == "rnnoise" { "Delay · 30 ms, including bypass" } else { "Delay · 20 ms, including bypass" };
-                self.ui.painter().text(r.left_top(), Align2::LEFT_TOP, text, theme::font(12.0 * s, Weight::Regular), theme::TEXT);
+                self.ui.painter().text(r.left_top(), Align2::LEFT_TOP, "Delay · 30 ms, including bypass", theme::font(12.0 * s, Weight::Regular), theme::TEXT);
             }
             Item::Divider => {
                 let r = self.screen(Rect::from_min_size(rect.min + Vec2::new(0.0, 4.0), Vec2::new(rect.width(), 1.0)));

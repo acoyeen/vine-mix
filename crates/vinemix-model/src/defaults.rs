@@ -9,8 +9,7 @@ pub fn default_configuration() -> Configuration {
     input.auto_assign_device = false;
     let mut high_pass = GraphNode::new("starter-high-pass", "highPass", "High-pass filter", 499.0, 200.0);
     high_pass.eq_bands = vec![EqBand::new("highPass", true, 80.0, 0.0, BUTTERWORTH_Q, 0.0)];
-    let mut denoiser = GraphNode::new("starter-denoiser", "denoiser", "Denoiser", 950.0, 200.0);
-    denoiser.denoiser.algorithm = "rnnoise".into();
+    let denoiser = GraphNode::new("starter-denoiser", "denoiser", "Denoiser", 950.0, 200.0);
     let expander = GraphNode::new("starter-expander", "expander", "Expander", 1401.0, 200.0);
     let mut compressor = GraphNode::new("starter-compressor", "compressor", "Compressor", 1924.0, 200.0);
     compressor.dynamics_ui_version = 1;

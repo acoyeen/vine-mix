@@ -272,10 +272,6 @@ pub fn compile_graph(graph: &AudioGraph) -> Result<GraphPlan, ModelError> {
         if !(0..=1).contains(&source.dynamics_ui_version) {
             return Err(ModelError::invalid("Unknown dynamics interface version."));
         }
-        range(source.denoiser.suppression_db, -40.0, 0.0, "Denoiser suppression must be between -40 and 0 dB.")?;
-        if source.denoiser.algorithm != "speex" && source.denoiser.algorithm != "rnnoise" {
-            return Err(ModelError::invalid("Unknown denoiser algorithm."));
-        }
         range(source.denoiser.rnnoise_mix, 0.0, 1.0, "RNNoise mix must be between 0 and 100 percent.")?;
         range(source.de_esser.frequency_hz, 2000.0, 12_000.0, "De-esser frequency must be between 2 and 12 kHz.")?;
         range(source.de_esser.threshold_db, -60.0, 0.0, "De-esser threshold must be between -60 and 0 dB.")?;
@@ -301,7 +297,7 @@ pub fn compile_graph(graph: &AudioGraph) -> Result<GraphPlan, ModelError> {
             1.0,
             "Voice Color character must be between 0 (Natural) and 1 (Broadcast).",
         )?;
-        node.denoiser = source.denoiser.clone();
+        node.denoiser = source.denoiser;
         node.de_esser = source.de_esser;
         node.plosive = source.plosive;
         node.reverb = source.reverb;
