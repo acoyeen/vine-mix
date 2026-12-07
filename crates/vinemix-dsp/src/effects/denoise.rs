@@ -261,6 +261,11 @@ impl Denoise {
     }
 
     pub fn process(&mut self, sample: Frame) -> Processed {
+        // SpeexDSP keeps running while RNNoise is fully selected, for 0.385%
+        // of a core (`denoise_engine_cost`). Stopping it means restarting it
+        // on the way back, and its noise estimate takes 1.5 to 2.5 s to
+        // form: until then it suppresses less than the warm one this 10 ms
+        // return crossfade relies on.
         let spectral = self.speex.process(sample);
         let strength = self.neural_mix.next();
         if !self.target_neural && self.algorithm_mix.value == 0.0 && self.algorithm_mix.remaining == 0 {

@@ -86,6 +86,15 @@ not, although its installer can report one. Setup suppresses application launch
 while a restart is pending. Cancelling a driver leaves the app installed, with
 the driver result explained; re-run Setup to retry.
 
+Setup checks each vendor archive against its pinned SHA-256, extracts it to
+Setup's temporary folder, and checks the vendor installer's own pinned SHA-256
+again immediately before starting it with administrator rights. That temporary
+folder belongs to the Windows user running Setup. The second check narrows the
+time in which another program of the same user could swap the installer; it
+does not remove it, and it does not cover the installer's companion files. A
+hostile program already running as that user is outside what a per-user Setup
+can defend against.
+
 ## Verification
 
 ```powershell

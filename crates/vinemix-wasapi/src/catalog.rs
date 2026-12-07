@@ -11,14 +11,14 @@
 //! ([`StreamWatch`]): a running stream thread only reads two atomics.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use vinemix_model::config::DeviceBinding;
 use vinemix_model::status::Endpoint;
-use windows::core::{implement, Interface, GUID, PCWSTR, PWSTR};
+use windows::core::{implement, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
     eCapture, eRender, EDataFlow, ERole, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
@@ -29,7 +29,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, S
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR, VT_UI4};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 
-use crate::policy::{endpoint_state, stream_still_selected, transport_family, virtual_name};
+use crate::policy::{endpoint_state, stream_still_selected, transport_family, virtual_name, EndpointClaims};
 use crate::win::{wait_any, Apartment, Event, Wait};
 
 const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -137,9 +137,9 @@ fn device_id(device: &IMMDevice) -> Option<String> {
     }
 }
 
-/// One complete inventory, or `None` when Windows failed mid-way (the caller
-/// keeps its previous snapshot). Optional metadata failures keep the known
-/// values for that exact identity.
+/// One complete inventory, or `None` when Windows could not list a whole
+/// direction (the caller keeps its previous snapshot). Optional metadata
+/// failures keep the known values for that exact identity.
 ///
 /// Activating an `IAudioClient` to read the mix format is a round trip into
 /// the Windows audio service for every endpoint, and device arrival raises a
@@ -154,15 +154,17 @@ pub fn collect_endpoints(enumerator: &IMMDeviceEnumerator, previous: &[Endpoint]
         // SAFETY: as above.
         let count = unsafe { devices.GetCount().ok()? };
         for index in 0..count {
+            // An endpoint that cannot be read while it is being unplugged is
+            // left out; it must not hide what happened to the others.
             // SAFETY: index within count.
-            let device = unsafe { devices.Item(index).ok()? };
-            let id = device_id(&device)?;
+            let Ok(device) = (unsafe { devices.Item(index) }) else { continue };
+            let Some(id) = device_id(&device) else { continue };
             let known = previous.iter().find(|e| e.id == id && e.direction == direction);
             let mut endpoint = known.cloned().unwrap_or_else(|| Endpoint { id: id.clone(), ..Endpoint::default() });
             endpoint.id = id;
             endpoint.direction = direction.into();
             // SAFETY: COM call on a live device.
-            let state: DEVICE_STATE = unsafe { device.GetState().ok()? };
+            let Ok(state) = (unsafe { device.GetState() }) else { continue };
             endpoint.state = endpoint_state(state.0).into();
             if endpoint.transport.is_empty() {
                 endpoint.transport = "physical".into();
@@ -251,8 +253,10 @@ pub fn collect_endpoints(enumerator: &IMMDeviceEnumerator, previous: &[Endpoint]
 pub struct StreamWatch {
     selection: DeviceBinding,
     endpoint_id: String,
-    channels: u32,
-    rate: u32,
+    /// The endpoint's mix format when the stream opened, or zeros until the
+    /// catalog has managed to read it.
+    channels: AtomicU32,
+    rate: AtomicU32,
     capture: bool,
     microphone: bool,
     required_transport: String,
@@ -264,8 +268,8 @@ impl StreamWatch {
         Arc::new(Self {
             selection,
             endpoint_id: endpoint.id.clone(),
-            channels: endpoint.channels,
-            rate: endpoint.rate,
+            channels: AtomicU32::new(endpoint.channels),
+            rate: AtomicU32::new(endpoint.rate),
             capture,
             microphone,
             required_transport: required_transport.to_owned(),
@@ -280,7 +284,9 @@ impl StreamWatch {
         self.stale.load(Ordering::Acquire)
     }
 
+    /// Catalog thread, or the opening worker before the watch is shared.
     fn evaluate(&self, devices: &[Endpoint]) {
+        let (channels, rate) = (self.channels.load(Ordering::Relaxed), self.rate.load(Ordering::Relaxed));
         let valid = stream_still_selected(
             devices,
             &self.selection,
@@ -288,11 +294,19 @@ impl StreamWatch {
             self.microphone,
             &self.required_transport,
             &self.endpoint_id,
-            self.channels,
-            self.rate,
+            channels,
+            rate,
         );
         if !valid {
             self.stale.store(true, Ordering::Release);
+        } else if channels == 0 || rate == 0 {
+            // Opened before the endpoint's format had been read: take it
+            // from the first inventory that has it, so that a later change
+            // is still noticed.
+            if let Some(endpoint) = devices.iter().find(|e| e.id == self.endpoint_id && e.channels != 0 && e.rate != 0) {
+                self.channels.store(endpoint.channels, Ordering::Relaxed);
+                self.rate.store(endpoint.rate, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -387,6 +401,7 @@ struct Shared {
 pub struct DeviceCatalog {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    claims: Arc<EndpointClaims>,
 }
 
 impl DeviceCatalog {
@@ -412,7 +427,12 @@ impl DeviceCatalog {
                 .ready
                 .wait_timeout_while(inventory, Duration::from_secs(3), |inventory| !inventory.initialized);
         }
-        Ok(Self { shared, thread: Some(thread) })
+        Ok(Self { shared, thread: Some(thread), claims: Arc::default() })
+    }
+
+    /// The render endpoints this catalog's workers hold open.
+    pub fn claims(&self) -> &Arc<EndpointClaims> {
+        &self.claims
     }
 
     pub fn enumerate(&self) -> Vec<Endpoint> {
@@ -452,6 +472,23 @@ impl Drop for DeviceCatalog {
     }
 }
 
+/// The unprompted re-enumeration interval without device notifications.
+const SWEEP_MS: u32 = 5000;
+
+/// How long the catalog thread waits before it enumerates again without
+/// being woken. `inventory` is what the enumeration just returned.
+fn sweep_delay(registered: bool, inventory: Option<&[Endpoint]>) -> u32 {
+    match inventory {
+        None => 1000,
+        // A failed format probe is retried by the next enumeration.
+        Some(endpoints) if endpoints.iter().any(|e| e.state == "Active" && (e.channels == 0 || e.rate == 0)) => SWEEP_MS,
+        // Windows reports every change as it happens; the sweep is only a
+        // backstop for a notification that was lost.
+        Some(_) if registered => 60_000,
+        Some(_) => SWEEP_MS,
+    }
+}
+
 fn run(shared: &Shared) {
     let apartment = Apartment::enter();
     let mut enumerator: Option<IMMDeviceEnumerator> = None;
@@ -472,25 +509,24 @@ fn run(shared: &Shared) {
                 registered = unsafe { enumerator.RegisterEndpointNotificationCallback(&notifications).is_ok() };
             }
         }
-        let mut delay = 5000;
+        let mut delay = SWEEP_MS;
         if shared.reprobe.swap(false, Ordering::AcqRel) {
             formats.clear();
         }
         if let Some(enumerator) = &enumerator {
             let previous = shared.inventory.lock().unwrap_or_else(|e| e.into_inner()).endpoints.clone();
-            match collect_endpoints(enumerator, &previous, &mut formats) {
-                Some(next) => {
-                    let mut inventory = shared.inventory.lock().unwrap_or_else(|e| e.into_inner());
-                    if inventory.endpoints != next {
-                        inventory.endpoints = next;
-                        // Open streams learn their verdict before they can
-                        // observe the new generation.
-                        shared.watches.evaluate(&inventory.endpoints);
-                        shared.generation.fetch_add(1, Ordering::Relaxed);
-                    }
+            let collected = collect_endpoints(enumerator, &previous, &mut formats);
+            delay = sweep_delay(registered, collected.as_deref());
+            // A failed enumeration is not evidence every endpoint vanished.
+            if let Some(next) = collected {
+                let mut inventory = shared.inventory.lock().unwrap_or_else(|e| e.into_inner());
+                if inventory.endpoints != next {
+                    inventory.endpoints = next;
+                    // Open streams learn their verdict before they can
+                    // observe the new generation.
+                    shared.watches.evaluate(&inventory.endpoints);
+                    shared.generation.fetch_add(1, Ordering::Relaxed);
                 }
-                // A transient failure is not evidence every endpoint vanished.
-                None => delay = 1000,
             }
         }
         {
@@ -510,7 +546,6 @@ fn run(shared: &Shared) {
             }
         }
     }
-    let _ = notifications.as_raw();
 }
 
 #[cfg(test)]
@@ -585,5 +620,129 @@ mod tests {
         let watch = StreamWatch::new(binding("a"), &resolved, true, true, "");
         watches.register(&watch, &now);
         assert!(watch.is_stale());
+    }
+
+    /// AUD-13: an endpoint whose first format probe failed is listed with
+    /// zeros. A stream opened then keeps running when the format is read,
+    /// and still reopens if the format later really changes.
+    #[test]
+    fn a_stream_opened_before_its_format_was_read_keeps_running_when_it_is() {
+        let watches = StreamWatches::default();
+        let mut unread = endpoint("a", "Active");
+        (unread.channels, unread.rate) = (0, 0);
+        let watch = StreamWatch::new(binding("a"), &unread, true, true, "");
+        watches.register(&watch, std::slice::from_ref(&unread));
+        watches.evaluate(&[endpoint("a", "Active")]);
+        assert!(!watch.is_stale(), "reading the format is not a format change");
+        let mut changed = endpoint("a", "Active");
+        changed.rate = 44_100;
+        watches.evaluate(&[changed]);
+        assert!(watch.is_stale());
+    }
+
+    /// AUD-10: with device notifications registered the periodic sweep is
+    /// a backstop, not the mechanism. It stays frequent only while there is
+    /// something a notification will not announce.
+    #[test]
+    fn the_fallback_sweep_is_rare_while_notifications_work() {
+        let settled = [endpoint("a", "Active"), endpoint("b", "Unplugged")];
+        assert_eq!(sweep_delay(true, Some(&settled)), 60_000);
+        assert_eq!(sweep_delay(false, Some(&settled)), 5000);
+        assert_eq!(sweep_delay(true, None), 1000, "a failed enumeration is retried soon");
+        let mut unread = endpoint("c", "Active");
+        (unread.channels, unread.rate) = (0, 0);
+        assert_eq!(sweep_delay(true, Some(&[settled[0].clone(), unread.clone()])), 5000, "so is a failed format probe");
+        unread.state = "Unplugged".into();
+        assert_eq!(sweep_delay(true, Some(&[unread])), 60_000, "an absent device has no format to read");
+    }
+
+    mod unreadable {
+        use super::super::*;
+        use windows::core::Ref;
+        use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+        use windows::Win32::Media::Audio::{IMMDeviceCollection, IMMDeviceCollection_Impl, IMMDeviceEnumerator_Impl, IMMDevice_Impl};
+        use windows::Win32::System::Com::{CoTaskMemAlloc, CLSCTX, STGM};
+
+        /// What Windows answers for one endpoint; `None` is a failing call.
+        type Answers = (Option<&'static str>, Option<u32>);
+
+        #[implement(IMMDevice)]
+        struct Device(Answers);
+
+        impl IMMDevice_Impl for Device_Impl {
+            fn Activate(&self, _: *const GUID, _: CLSCTX, _: *const PROPVARIANT, _: *mut *mut core::ffi::c_void) -> windows::core::Result<()> {
+                Err(E_NOTIMPL.into())
+            }
+            fn OpenPropertyStore(&self, _: STGM) -> windows::core::Result<IPropertyStore> {
+                Err(E_NOTIMPL.into())
+            }
+            fn GetId(&self) -> windows::core::Result<PWSTR> {
+                let text = crate::win::wide(self.0 .0.ok_or(E_FAIL)?);
+                // SAFETY: a copy the caller frees with CoTaskMemFree.
+                unsafe {
+                    let copy = CoTaskMemAlloc(text.len() * 2).cast::<u16>();
+                    std::ptr::copy_nonoverlapping(text.as_ptr(), copy, text.len());
+                    Ok(PWSTR(copy))
+                }
+            }
+            fn GetState(&self) -> windows::core::Result<DEVICE_STATE> {
+                Ok(DEVICE_STATE(self.0 .1.ok_or(E_FAIL)?))
+            }
+        }
+
+        #[implement(IMMDeviceCollection)]
+        struct Collection(Vec<Answers>);
+
+        impl IMMDeviceCollection_Impl for Collection_Impl {
+            fn GetCount(&self) -> windows::core::Result<u32> {
+                Ok(self.0.len() as u32)
+            }
+            fn Item(&self, index: u32) -> windows::core::Result<IMMDevice> {
+                Ok(Device(self.0[index as usize]).into())
+            }
+        }
+
+        /// Lists `0` as the capture endpoints and no render endpoints.
+        #[implement(IMMDeviceEnumerator)]
+        struct Enumerator(Vec<Answers>);
+
+        impl IMMDeviceEnumerator_Impl for Enumerator_Impl {
+            fn EnumAudioEndpoints(&self, flow: EDataFlow, _: DEVICE_STATE) -> windows::core::Result<IMMDeviceCollection> {
+                Ok(Collection(if flow == eCapture { self.0.clone() } else { Vec::new() }).into())
+            }
+            fn GetDefaultAudioEndpoint(&self, _: EDataFlow, _: ERole) -> windows::core::Result<IMMDevice> {
+                Err(E_NOTIMPL.into())
+            }
+            fn GetDevice(&self, _: &PCWSTR) -> windows::core::Result<IMMDevice> {
+                Err(E_NOTIMPL.into())
+            }
+            fn RegisterEndpointNotificationCallback(&self, _: Ref<IMMNotificationClient>) -> windows::core::Result<()> {
+                Ok(())
+            }
+            fn UnregisterEndpointNotificationCallback(&self, _: Ref<IMMNotificationClient>) -> windows::core::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// N-32: an endpoint that fails `GetId` or `GetState` while it is
+        /// being unplugged is left out of the inventory. It used to abort
+        /// the whole enumeration, hiding every other change until it went.
+        #[test]
+        fn an_endpoint_that_cannot_be_read_does_not_hide_the_others() {
+            const ACTIVE: u32 = 0x1;
+            const UNPLUGGED: u32 = 0x8;
+            let enumerator: IMMDeviceEnumerator = Enumerator(vec![
+                (Some("first"), Some(UNPLUGGED)),
+                (None, Some(UNPLUGGED)),
+                (Some("leaving"), None),
+                (Some("last"), Some(ACTIVE)),
+            ])
+            .into();
+            let endpoints = collect_endpoints(&enumerator, &[], &mut MixFormatCache::new()).expect("the endpoints that could be read");
+            let listed: Vec<(&str, &str)> = endpoints.iter().map(|e| (e.id.as_str(), e.state.as_str())).collect();
+            assert_eq!(listed, [("first", "Unplugged"), ("last", "Active")]);
+            // AUD-13: active, but its audio client could not be activated.
+            assert_eq!((endpoints[1].channels, endpoints[1].rate), (0, 0));
+        }
     }
 }

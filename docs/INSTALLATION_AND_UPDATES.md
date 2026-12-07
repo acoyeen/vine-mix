@@ -120,9 +120,20 @@ historical installer hashes do not describe the current package.
 
 ## In-app updates
 
-Beta 2 and later provide **Check for updates** in Settings. Checking, downloading
-and installation are separate actions. Optional daily checks never install an
-update without your choice. Beta 1 needs a manual upgrade to gain this feature.
+In the development build, turn on **Settings → Automatically download updates**
+to check on a foreground cold start and daily while VineMix is running. This
+option defaults to off. Existing check-only preferences continue to discover
+releases until you opt into downloads. You can also check and download manually
+in **Settings → Check for updates**.
+
+When the download passes verification, **Restart to update** appears beside the
+layout lock in the header. Choose it when you can briefly pause audio. You can
+keep working and return to the button after reopening VineMix. The Updates
+window shows the version, download progress and check result.
+
+Opening the desktop after quitting shows the VineMix logo during engine and
+workspace startup. Reopening an existing desktop from the tray returns directly
+to the mixer. A slow update service leaves audio startup free to proceed.
 
 **Download update** verifies signed release metadata and the exact package hash
 while the current session remains available. **Install and restart** first saves
@@ -134,6 +145,14 @@ A successful restart requires the expected version, workspace identity and
 advancing engine frames. A safe rollback reopens the previous application;
 ambiguous or interrupted replacement can require manual repair. The updater
 never restores an older workspace over newer data. See [worker recovery limits](UPDATE_WORKER.md).
+
+Old update files are tidied after an ordinary start, once the engine is
+connected. The most recent finished update is always kept, and other finished
+updates for 30 days, under `%LOCALAPPDATA%\VineMix\updates`. Downloads that no
+restart offer points to go after a day. The standalone build's runtime caches
+of other releases go once nothing has started from them for 30 days. An
+unfinished update, one that needs manual repair, and anything in use is never
+removed.
 
 The project signature authenticates update metadata and package hashes; it is
 separate from Windows Authenticode signing. If the update service is unavailable,

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use eframe::egui::{self, Align2, Color32, Id, Key, PointerButton, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use vinemix_model::config::GraphNode;
 
-use super::{connection_help, from_point, gradient_stroke, now, to_point, Canvas, Gesture, Menu, Projection, SocketRef};
+use super::{connection_help, feedback_repaint, from_point, gradient_stroke, now, to_point, Canvas, Gesture, Menu, Projection, SocketRef};
 use crate::editing;
 use crate::frames;
 use crate::graph::{self, canvas as policy, canvas::DetailLevel};
@@ -307,6 +307,9 @@ impl Canvas {
                         }
                     });
                 }
+                Action::EditGraph(change) => {
+                    mixer.edit(move |w| change(&mut w.config.graph));
+                }
                 Action::BeginGesture => mixer.begin_edit_gesture(None),
                 Action::EndGesture => mixer.end_edit_gesture(),
                 Action::Message(text, error) => self.set_message(mixer, &text, error),
@@ -560,8 +563,12 @@ impl Canvas {
         if !self.has_active_gesture() {
             self.snap = self.snap.take().filter(|s| self.is_current_socket(mixer, s));
         }
-        if self.has_active_gesture() || self.feedback.deadline > 0.0 {
+        if self.has_active_gesture() {
             ctx.request_repaint();
+        }
+        if let Some(remaining) = self.feedback_remaining(now()) {
+            let animated = !mixer.reduced_animation() && crate::platform::client_area_animation();
+            ctx.request_repaint_after(feedback_repaint(remaining, animated));
         }
         self.show_menus(ui, mixer);
     }

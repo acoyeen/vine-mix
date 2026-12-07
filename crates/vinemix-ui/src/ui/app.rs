@@ -80,6 +80,10 @@ pub struct App {
     /// False while an updated candidate confirms its health.
     window_enabled: bool,
     wordmark: super::brand::Wordmark,
+    startup_logo: super::brand::Wordmark,
+    startup_at: Option<f64>,
+    showed_update_check: bool,
+    fade_at: Option<f64>,
     health: Option<Receiver<crate::update::session::HealthOutcome>>,
     automation: Option<super::automation::Automation>,
 }
@@ -154,9 +158,9 @@ fn compact_status(status: &str) -> &str {
 
 impl App {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(cc: &eframe::CreationContext<'_>, link: Arc<EngineLink>, commands: Receiver<Command>, sender: Sender<Command>, startup: Startup) -> Self {
+    pub fn new(ctx: &egui::Context, link: Arc<EngineLink>, commands: Receiver<Command>, sender: Sender<Command>, startup: Startup) -> Self {
         let whats_new = super::whats_new::WhatsNew::begin(startup.settings_existed, startup.preview);
-        Self::build(&cc.egui_ctx, link, commands, sender, startup, whats_new)
+        Self::build(ctx, link, commands, sender, startup, whats_new)
     }
 
     /// A complete application over a preview workspace and node groups, for
@@ -193,6 +197,8 @@ impl App {
         egui_extras::install_image_loaders(ctx);
         ctx.set_theme(egui::Theme::Dark);
         let Startup { background, preview, settings_existed: _, exit_flag, exit_code, update_health, rollback_notice, repaint } = startup;
+        let special = update_health.is_some() || rollback_notice.is_some();
+        let cold_start = !preview && !background && !special;
         let health = update_health.map(|transaction| crate::update::session::observe_candidate(Arc::clone(&link), transaction, repaint));
         let mut app = Self {
             link,
@@ -221,6 +227,7 @@ impl App {
             updates: {
                 let mut updates = super::updates::UpdatesUi::default();
                 updates.set_preview(preview);
+                updates.begin_session(ctx, cold_start, special);
                 updates
             },
             preview,
@@ -228,6 +235,10 @@ impl App {
             exit_code,
             window_enabled: health.is_none(),
             wordmark: super::brand::Wordmark::default(),
+            startup_logo: super::brand::Wordmark::default(),
+            startup_at: cold_start.then(seconds),
+            showed_update_check: false,
+            fade_at: None,
             health,
             automation: super::automation::Automation::from_environment(),
         };
@@ -283,6 +294,13 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn finish_startup(&mut self, ctx: &egui::Context) {
+        if self.startup_at.take().is_some() {
+            self.fade_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title("VineMix · Patch workspace".into()));
+        }
+    }
+
     fn hide_window(&mut self, ctx: &egui::Context) {
         if self.preview {
             self.allow_close = true;
@@ -290,6 +308,7 @@ impl App {
             return;
         }
         self.hidden = true;
+        self.finish_startup(ctx);
         self.link.state().visible = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -513,6 +532,9 @@ impl App {
         if widgets::button(ui, Id::unique("settings"), settings, "Settings", ButtonStyle::toolbar(13.0), settings_enabled, 1.0).clicked() {
             self.settings_open = !self.settings_open;
             self.settings_search.reset();
+            if self.settings_open {
+                self.link.state().refresh_startup_registration();
+            }
         }
         // A verified update waits: mark Settings until it is handled.
         if let Some(version) = self.updates.available_version() {
@@ -522,6 +544,16 @@ impl App {
         }
         let lock = Rect::from_min_size(Pos2::new(x - 34.0, rect.center().y - 14.0), Vec2::new(34.0, 28.0));
         self.layout_lock_button(ui, lock);
+        if let Some(version) = self.updates.ready_version() {
+            let action = Rect::from_min_size(Pos2::new(lock.left() - 130.0, settings.top()), Vec2::new(124.0, 26.0));
+            let enabled = settings_enabled && !self.updates.is_busy() && self.link.state().can_restart_engine() && vinemix_platform::development_instance().is_none()
+                && !self.quitting && matches!(self.quit, QuitPhase::Idle);
+            let tip = format!("Restart to install VineMix {version}. Audio briefly pauses while your saved workspace reopens.");
+            if widgets::button(ui, Id::unique("restart-to-update"), action, "Restart to update", ButtonStyle::toolbar_primary(13.0), enabled, 1.0).tip(tip).clicked() {
+                self.settings_open = false;
+                self.updates.start_install(&ctx, &self.link);
+            }
+        }
         if self.settings_open {
             self.settings_menu(ui, settings);
         }
@@ -930,13 +962,13 @@ impl App {
         child.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
             if super::dialog::button(ui, "Retry", false, true, 14.0, 30.0).clicked() {
-                self.link.recover_settings("recoveryRetry");
+                self.link.recover_settings(vinemix_ipc::command::RECOVERY_RETRY);
             }
             if super::dialog::button(ui, "Restore backup", false, can_restore, 14.0, 30.0).clicked() {
-                self.link.recover_settings("restoreBackup");
+                self.link.recover_settings(vinemix_ipc::command::RESTORE_BACKUP);
             }
             if super::dialog::button(ui, "Start fresh · preserve originals", false, can_fresh, 14.0, 30.0).clicked() {
-                self.link.recover_settings("startFresh");
+                self.link.recover_settings(vinemix_ipc::command::START_FRESH);
             }
         });
     }
@@ -1396,6 +1428,38 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         let full = ui.max_rect();
+        let mut splash_opacity = None;
+        if let Some(started) = self.startup_at {
+            let now = seconds();
+            let state = self.link.state();
+            let ready = state.can_edit() && state.snapshot().is_some();
+            let reveal = state.has_settings_recovery() || now - started >= 5.0 || self.quitting || !matches!(self.quit, QuitPhase::Idle);
+            let reduced = state.reduced_animation();
+            let status = state.connection_status.clone();
+            drop(state);
+            if reveal || (ready && reduced) {
+                self.finish_startup(&ctx);
+            } else if self.updates.checking() && !self.showed_update_check {
+                self.showed_update_check = true;
+                self.startup_logo.paint_startup(ui, "Checking for updates…", 1.0);
+                ctx.request_repaint();
+                return;
+            } else if ready {
+                let opacity = 1.0 - ((now - *self.fade_at.get_or_insert(now)) / 0.15) as f32;
+                if opacity <= 0.0 {
+                    self.finish_startup(&ctx);
+                } else {
+                    splash_opacity = Some(opacity);
+                    ui.disable();
+                    ctx.request_repaint();
+                }
+            } else {
+                let label = if self.updates.checking() && now - started < 0.65 { "Checking for updates…" } else { &status };
+                self.startup_logo.paint_startup(ui, label, 1.0);
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                return;
+            }
+        }
         ui.painter().rect_filled(full, 0.0, theme::WINDOW);
         // The whole window stays inert while an update candidate is checked.
         if !self.window_enabled {
@@ -1457,7 +1521,7 @@ impl eframe::App for App {
         }
         self.title_bar(ui, title);
         self.window_shortcuts(&ctx);
-        if matches!(self.overlay, Overlay::None) && !self.settings_open {
+        if self.startup_at.is_none() && matches!(self.overlay, Overlay::None) && !self.settings_open {
             let (can_edit, frames, pending) = {
                 let mixer = self.link.state();
                 (mixer.can_edit(), mixer.meter_audio_frames(), mixer.pending_edit_count())
@@ -1469,6 +1533,9 @@ impl eframe::App for App {
         }
         self.overlays(ui, Rect::from_min_max(Pos2::new(inner.left(), title.bottom() + 1.0), inner.max));
         self.resize_borders(&ctx, ui, full);
+        if let Some(opacity) = splash_opacity {
+            self.startup_logo.paint_startup(ui, "Loading your nodes…", opacity);
+        }
         if !matches!(self.quit, QuitPhase::Idle) {
             let layer = egui::LayerId::new(egui::Order::Foreground, Id::unique("quit-busy"));
             ctx.layer_painter(layer).rect_filled(full, 0.0, Color32::from_black_alpha(80));

@@ -559,6 +559,13 @@ allowed for Line 1; an unavailable direct connection reports an error instead of
 falling back to shared playback. See [microphone audio in Discord screen shares](APP_AUDIO.md#microphone-audio-in-discord-screen-shares)
 for the fix, measured results, and capture scope.
 
+A Listening output plays through shared mode, so a whole-screen share or a
+recording of all system audio can pick it up together with the original app,
+and viewers hear that sound twice. **Direct** on a Listening output (unreleased)
+gives VineMix sole use of the device and keeps the output out of those captures.
+Other apps cannot play to that device while it is on. See
+[listening outputs in screen shares and recordings](APP_AUDIO.md#listening-outputs-in-screen-shares-and-recordings).
+
 App trees, protected content and simultaneous sessions have limitations. See
 [app capture and its Microsoft sources](APP_AUDIO.md). Real Spotify/game
 capture and audible routing still require the deferred qualification session.

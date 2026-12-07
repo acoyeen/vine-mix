@@ -199,6 +199,12 @@ impl Default for Canvas {
     }
 }
 
+/// When a showing message next needs painting. Its countdown bar moves
+/// only with animation on; otherwise nothing changes until it goes.
+fn feedback_repaint(remaining: f64, animated: bool) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(if animated { remaining.min(1.0 / 30.0) } else { remaining })
+}
+
 fn now() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
@@ -288,6 +294,21 @@ impl Canvas {
             return None;
         }
         Some((self.feedback.text.clone(), self.feedback.error, remaining))
+    }
+
+    /// Forgets a message whose time is up and says how long a showing one
+    /// has left. An expired message left in place would count as showing
+    /// and keep the window repainting.
+    fn feedback_remaining(&mut self, now: f64) -> Option<f64> {
+        if self.feedback.deadline <= 0.0 {
+            return None;
+        }
+        let remaining = self.feedback.deadline - now;
+        if remaining <= 0.0 {
+            self.feedback = Feedback::default();
+            return None;
+        }
+        Some(remaining)
     }
 
     /// Any numeric draft that would not apply (`UpdateEditorCommit`).
@@ -911,10 +932,10 @@ impl Canvas {
             };
             self.cancel_cable();
             match plan {
-                Ok(Some(plan)) => {
-                    self.set_message(mixer, if target.is_none() { "Cable removed." } else { "Cable moved." }, false);
-                    let _ = mixer.try_edit(move |w| editing::apply_edge_plan(&mut w.config.graph, &plan));
-                }
+                Ok(Some(plan)) => match mixer.try_edit(move |w| editing::apply_edge_plan(&mut w.config.graph, &plan)) {
+                    Ok(()) => self.set_message(mixer, if target.is_none() { "Cable removed." } else { "Cable moved." }, false),
+                    Err(error) => self.set_message(mixer, &error, true),
+                },
                 Ok(None) => self.set_message(mixer, "Original cable kept.", false),
                 Err(error) => self.set_message(mixer, &error, true),
             }
@@ -1203,11 +1224,13 @@ impl Canvas {
             return;
         }
         match editing::prepare_removal(mixer.graph(), &originals) {
-            Ok(plan) => {
-                let _ = mixer.try_edit(move |w| editing::apply_edge_plan(&mut w.config.graph, &plan));
-                let count = originals.len();
-                self.set_message(mixer, &format!("Removed {count} connection{}.", if count == 1 { "" } else { "s" }), false);
-            }
+            Ok(plan) => match mixer.try_edit(move |w| editing::apply_edge_plan(&mut w.config.graph, &plan)) {
+                Ok(()) => {
+                    let count = originals.len();
+                    self.set_message(mixer, &format!("Removed {count} connection{}.", if count == 1 { "" } else { "s" }), false);
+                }
+                Err(error) => self.set_message(mixer, &error, true),
+            },
             Err(error) => self.set_message(mixer, &error, true),
         }
     }
@@ -1452,5 +1475,65 @@ pub fn describe_connection(graph: &AudioGraph, edge: &GraphEdge) -> (String, Str
             "Detector only; adds no audible audio".into(),
         ),
         _ => ("Audio connection".into(), route, format!("Connection {} · Saved level {gain}", if edge.muted { "off" } else { "on" }), String::new()),
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    /// N-09: a message whose time is up is forgotten, so it stops asking
+    /// for frames.
+    #[test]
+    fn an_expired_message_is_cleared() {
+        let mut canvas = Canvas::default();
+        assert_eq!(canvas.feedback_remaining(now()), None);
+        canvas.set_notice("Update check finished");
+        let shown_at = canvas.feedback.deadline - FEEDBACK_SECONDS;
+        let remaining = canvas.feedback_remaining(shown_at + 1.0).expect("still showing");
+        assert!((remaining - 4.0).abs() < 1e-9);
+        assert!(canvas.feedback.deadline > 0.0);
+        assert_eq!(canvas.feedback_remaining(shown_at + FEEDBACK_SECONDS), None);
+        assert_eq!(canvas.feedback.deadline, 0.0);
+        assert!(canvas.feedback.text.is_empty());
+        assert!(canvas.feedback_view().is_none());
+    }
+
+    /// N-34: a cable edit the workspace refuses is not announced as done.
+    #[test]
+    fn a_refused_cable_edit_is_not_reported_as_done() {
+        let mut mixer = MixerState::new(true);
+        mixer.queue_preview_edits = true;
+        let mut configuration = vinemix_model::config::Configuration { version: 2, revision: 1, ..Default::default() };
+        configuration.graph = crate::graph::fresh();
+        let snapshot = crate::protocol::Snapshot { settings_state: "loaded".into(), configuration, settings_path: "x".into(), ..Default::default() };
+        mixer.accept(snapshot, false).unwrap();
+        let cable = mixer.graph().edges[0].clone();
+        let mut canvas = Canvas::default();
+        // The input end of `cable` is held and released over empty canvas.
+        let release = |canvas: &mut Canvas, mixer: &mut MixerState| {
+            canvas.gesture = Gesture::Socket { start: Pos2::ZERO, dragging: true, moved: true };
+            canvas.pending = Some(SocketRef { node: cable.from.clone(), kind: "audio", port: "audio", output: true });
+            canvas.rewire = Some(cable.clone());
+            canvas.finish_connection(mixer, Pos2::new(-10_000.0, -10_000.0), true);
+        };
+
+        // The engine went away while the cable was held.
+        mixer.set_connected(false);
+        release(&mut canvas, &mut mixer);
+        assert!(mixer.graph().edges.iter().any(|e| e.id == cable.id), "nothing was removed");
+        assert_eq!(canvas.last_message(), "Wait for the audio engine before changing the workspace.");
+
+        mixer.set_connected(true);
+        release(&mut canvas, &mut mixer);
+        assert!(mixer.graph().edges.iter().all(|e| e.id != cable.id));
+        assert_eq!(canvas.last_message(), "Cable removed.");
+    }
+
+    #[test]
+    fn a_showing_message_repaints_only_as_often_as_it_moves() {
+        assert_eq!(feedback_repaint(4.0, false), std::time::Duration::from_secs(4));
+        assert_eq!(feedback_repaint(4.0, true), std::time::Duration::from_secs_f64(1.0 / 30.0));
+        assert_eq!(feedback_repaint(0.01, true), std::time::Duration::from_secs_f64(0.01));
     }
 }

@@ -45,8 +45,9 @@ original launcher and installed using `File.Replace`, retaining the old
 launcher. Private recovery storage can be on another volume. Replacement and
 rollback recheck file hashes; a newer or unfamiliar payload file is preserved.
 Only explicitly inventoried application files and owned uninstall registration
-participate in rollback. Settings checkpoint copies are retained privately and
-are never restored over user data, including when health fails.
+participate in rollback. Settings checkpoint copies are retained privately with
+their transaction and are never restored over user data, including when health
+fails.
 
 Candidate checks include expected desktop/engine file versions, installed
 inventory integrity and an inert `--release-smoke` invocation. Successful inert
@@ -68,7 +69,9 @@ registered for bounded per-user RunOnce recovery, with at most three attempts;
 normal desktop startup inspects unfinished transactions as an additional path.
 RunOnce execution is subject to Windows logon behavior and is not a guarantee of
 immediate recovery. Committed backups and failed transaction evidence remain
-available for inspection. More than 4096 transaction directories produces an
+available for inspection: the most recent finished transaction always, other
+finished ones for 30 days after a later healthy start, and an unfinished one or
+one that needs manual repair until it is resolved. More than 4096 transaction directories produces an
 actionable history-archiving error, rather than silently ignoring later entries.
 Protected terminal journals are checked without rehashing retired payloads on
 every launch. Unfinished entries still undergo full signed-byte verification.

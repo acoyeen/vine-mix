@@ -316,6 +316,10 @@ pub struct GraphNode {
     pub bypass: bool,
     pub collapsed: bool,
     pub auto_assign_device: bool,
+    /// Listening outputs only: play through exclusive WASAPI so the output
+    /// is absent from other programs' captures (ISSUE-063). Saved only when
+    /// on, so workspaces that never use it are written exactly as before.
+    pub direct: bool,
 }
 
 impl Default for GraphNode {
@@ -353,6 +357,7 @@ impl Default for GraphNode {
             bypass: false,
             collapsed: false,
             auto_assign_device: true,
+            direct: false,
         }
     }
 }
@@ -455,10 +460,18 @@ impl Default for Configuration {
 
 // ---------------------------------------------------------------- reading --
 
+/// A legacy send or bus level. Its range is checked on the number as written:
+/// narrowing first would round a level just outside the range onto the limit.
+fn read_legacy_gain(value: &Value) -> Result<f32, ModelError> {
+    let gain = json::get_f64(json::at(value, "gainDb")?)?;
+    crate::validate::check_bus_gain(gain)?;
+    Ok(gain as f32)
+}
+
 fn read_send(value: &Value) -> Result<SendControl, ModelError> {
     Ok(SendControl {
         enabled: json::get_bool(json::at(value, "enabled")?)?,
-        gain_db: json::get_f64(json::at(value, "gainDb")?)? as f32,
+        gain_db: read_legacy_gain(value)?,
     })
 }
 
@@ -473,7 +486,7 @@ fn read_source(value: &Value) -> Result<SourceControl, ModelError> {
 fn read_bus(value: &Value) -> Result<BusControl, ModelError> {
     Ok(BusControl {
         muted: json::get_bool(json::at(value, "muted")?)?,
-        gain_db: json::get_f64(json::at(value, "gainDb")?)? as f32,
+        gain_db: read_legacy_gain(value)?,
     })
 }
 
@@ -732,6 +745,7 @@ pub fn read_node(value: &Value) -> Result<GraphNode, ModelError> {
         bypass: json::value_bool(value, "bypass", d.bypass)?,
         collapsed: json::value_bool(value, "collapsed", d.collapsed)?,
         auto_assign_device: json::value_bool(value, "autoAssignDevice", d.auto_assign_device)?,
+        direct: json::value_bool(value, "direct", d.direct)?,
         stereo_width: json::value_f64(value, "stereoWidth", d.stereo_width)?,
         pan_position: json::value_f64(value, "panPosition", d.pan_position)?,
         crossfade_position: json::value_f64(value, "crossfadePosition", d.crossfade_position)?,
@@ -898,7 +912,10 @@ pub fn node_json(node: &GraphNode) -> Value {
     let c = &node.compressor;
     let d = &node.ducking;
     let e = &node.expander;
-    ObjectBuilder::new()
+    let builder = ObjectBuilder::new();
+    // Written only when on: an unchanged workspace stays byte-identical.
+    let builder = if node.direct { builder.set("direct", true) } else { builder };
+    builder
         .set("id", node.id.as_str())
         .set("kind", node.kind.as_str())
         .set("name", node.name.as_str())
@@ -1043,6 +1060,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// N-35: a legacy level just outside its range is refused as written,
+    /// not rounded onto the limit by the narrowing to single precision.
+    #[test]
+    fn legacy_levels_are_checked_before_narrowing() {
+        let document = crate::defaults::default_configuration().to_json();
+        assert!(Configuration::from_json(&document).is_ok());
+        let refused = |change: &dyn Fn(&mut Value)| {
+            let mut document = document.clone();
+            change(&mut document);
+            Configuration::from_json(&document).unwrap_err().to_string()
+        };
+        let message = "Volume must be between -60 and +12 dB.";
+        assert_eq!(12.000_000_1_f64 as f32, 12.0, "the value this test relies on rounds onto the limit");
+        assert_eq!(refused(&|d| d["busA"]["gainDb"] = json!(12.000_000_1)), message);
+        assert_eq!(refused(&|d| d["sources"][0]["b"]["gainDb"] = json!(-60.000_000_1)), message);
+        let mut limits = document.clone();
+        limits["busB"]["gainDb"] = json!(12.0);
+        limits["sources"][1]["a"]["gainDb"] = json!(-60);
+        assert!(Configuration::from_json(&limits).is_ok());
+    }
+
     #[test]
     fn dynamics_ui_version_is_a_bounded_integer_before_conversion() {
         assert_eq!(read_node(&json!({})).unwrap().dynamics_ui_version, 0);
@@ -1104,6 +1142,22 @@ mod tests {
         assert_eq!(node.control_multiplier, -1.0);
         assert!(node.auto_assign_device);
         assert!(read_node(&json!({"device": {"id": ""}})).is_err(), "a present device needs every key");
+        assert!(!node.direct, "Direct output is opt-in");
+    }
+
+    /// ISSUE-063: Direct output survives a save and load, and a node that
+    /// does not use it is written without the key.
+    #[test]
+    fn direct_output_is_saved_only_when_on() {
+        let mut node = GraphNode::new("out", "output", "Headphones", 0.0, 0.0);
+        let plain = node_json(&node);
+        assert!(plain.get("direct").is_none());
+        assert_eq!(read_node(&plain).unwrap(), node);
+        node.direct = true;
+        let saved = node_json(&node);
+        assert_eq!(saved.get("direct"), Some(&json!(true)));
+        assert_eq!(read_node(&saved).unwrap(), node);
+        assert!(read_node(&json!({"id": "out", "kind": "output", "direct": "yes"})).is_err());
     }
 
     #[test]

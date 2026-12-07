@@ -4,6 +4,7 @@
 
 pub mod files;
 pub mod model;
+pub mod prune;
 pub mod session;
 pub mod transaction;
 pub mod windows;

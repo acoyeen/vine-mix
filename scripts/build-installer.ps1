@@ -89,7 +89,11 @@ $installer = Join-Path $OutputDirectory ('VineMix-' + $version + '-Setup-x64.exe
 if (Test-Path -LiteralPath $installer) { throw 'The output installer already exists. Choose a new output directory; prior candidates are retained.' }
 $vb = $drivers.drivers | Where-Object id -eq 'vb-cable'
 $vac = $drivers.drivers | Where-Object id -eq 'vac-lite'
-$arguments = @('/Qp',('/DPayloadDir=' + $payload),('/DAppVersion=' + $version),('/DNumericVersion=' + $release.numericVersion),('/DDisplayVersion=' + $release.displayVersion),('/DDriverArchiveDir=' + $cache),('/DOutputDir=' + $OutputDirectory),('/DVbArchiveHash=' + $vb.archiveSha256),('/DVacArchiveHash=' + $vac.archiveSha256),(Join-Path $project 'installer\VineMix.iss'))
+# Setup hashes each vendor installer again just before running it elevated.
+$vbSetup = [string]@($vb.files | Where-Object path -eq $vb.installExecutable).sha256
+$vacSetup = [string]@($vac.files | Where-Object path -eq $vac.installExecutable).sha256
+if ($vbSetup -notmatch '^[0-9A-Fa-f]{64}$' -or $vacSetup -notmatch '^[0-9A-Fa-f]{64}$') { throw 'installer\drivers.json does not list one SHA-256 for each driver installer.' }
+$arguments = @('/Qp',('/DPayloadDir=' + $payload),('/DAppVersion=' + $version),('/DNumericVersion=' + $release.numericVersion),('/DDisplayVersion=' + $release.displayVersion),('/DDriverArchiveDir=' + $cache),('/DOutputDir=' + $OutputDirectory),('/DVbArchiveHash=' + $vb.archiveSha256),('/DVacArchiveHash=' + $vac.archiveSha256),('/DVbSetupHash=' + $vbSetup),('/DVacSetupHash=' + $vacSetup),(Join-Path $project 'installer\VineMix.iss'))
 & $compiler @arguments 2>&1 | Tee-Object -LiteralPath (Join-Path $stage 'compiler.log')
 if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed. See staging compiler.log.' }
 if (-not (Test-Path -LiteralPath $installer)) { throw 'The compiler did not produce the expected installer.' }

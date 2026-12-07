@@ -1,6 +1,9 @@
 //! Device identity and stream-selection policy, shared by enumeration,
 //! workers and validation (`windows_audio.cpp`, `engine.cpp`). Platform-free.
 
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use vinemix_model::config::DeviceBinding;
 use vinemix_model::status::Endpoint;
 
@@ -73,6 +76,15 @@ pub fn resolve_endpoint(devices: &[Endpoint], selection: &DeviceBinding, capture
     }
 }
 
+/// A Listening output with Direct on: the same devices as `"listening"`,
+/// opened in exclusive mode.
+pub const LISTENING_DIRECT: &str = "listeningDirect";
+
+/// Both spellings of a Listening output's transport.
+pub fn is_listening_transport(required_transport: &str) -> bool {
+    required_transport == "listening" || required_transport == LISTENING_DIRECT
+}
+
 /// Why `endpoint` cannot back this stream, or `None` when it can.
 pub fn stream_endpoint_rejection(
     endpoint: &Endpoint,
@@ -83,7 +95,7 @@ pub fn stream_endpoint_rejection(
     if endpoint.direction != if capture { "capture" } else { "render" } {
         return Some("The device has the wrong audio direction for this node");
     }
-    if required_transport == "listening" {
+    if is_listening_transport(required_transport) {
         return if !capture && endpoint.is_listening() {
             None
         } else {
@@ -102,6 +114,15 @@ pub fn stream_endpoint_rejection(
         return Some("Select the virtual cable receive endpoint in setup");
     }
     None
+}
+
+/// Whether an endpoint's mix format (channels, rate) differs from the one a
+/// stream was opened against. The inventory holds zeros for an endpoint
+/// whose format it has not managed to read yet: that is no format at all,
+/// and reading it later is not a change.
+pub fn format_changed(opened: (u32, u32), now: (u32, u32)) -> bool {
+    let known = |format: (u32, u32)| format.0 != 0 && format.1 != 0;
+    known(opened) && known(now) && opened != now
 }
 
 /// Whether an open stream is still the right stream for `selection` in this
@@ -124,8 +145,7 @@ pub fn stream_still_selected(
         Some(selected) => {
             selected.state == "Active"
                 && selected.id == endpoint_id
-                && selected.channels == channels
-                && selected.rate == rate
+                && !format_changed((channels, rate), (selected.channels, selected.rate))
                 && stream_endpoint_rejection(&selected, capture, microphone, required_transport).is_none()
         }
         None => false,
@@ -172,9 +192,79 @@ impl TopologyGrace {
     }
 }
 
-/// Field-wise equality used to decide whether the catalog changed.
-pub fn same_endpoints(a: &[Endpoint], b: &[Endpoint]) -> bool {
-    a == b
+/// Which of this engine's render streams hold which endpoint, and whether
+/// exclusively.
+///
+/// Windows refuses a shared stream on a device that another stream holds
+/// exclusively, and an exclusive stream on a device with any stream open.
+/// When an output changes mode, the worker for the new mode is created while
+/// the old worker is still playing. It waits here for the old one to let go
+/// instead of failing to open and backing off.
+#[derive(Debug, Default)]
+pub struct EndpointClaims {
+    table: Mutex<ClaimTable>,
+    released: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ClaimTable {
+    last_token: u64,
+    /// (token, endpoint ID, exclusive)
+    held: Vec<(u64, String, bool)>,
+}
+
+/// One stream's hold on an endpoint. Dropping it wakes the workers waiting
+/// for that endpoint.
+#[derive(Debug)]
+pub struct EndpointClaim {
+    claims: Arc<EndpointClaims>,
+    token: u64,
+    waited: bool,
+}
+
+impl EndpointClaims {
+    /// Records a hold on `endpoint` once no other stream holds it in a
+    /// conflicting mode. Waits at most `limit` for that, then records the
+    /// hold anyway and lets the device decide. Returns `None` as soon as
+    /// `cancelled` reports true.
+    pub fn acquire(self: &Arc<Self>, endpoint: &str, exclusive: bool, limit: Duration, cancelled: &dyn Fn() -> bool) -> Option<EndpointClaim> {
+        // Nothing signals this wait when `cancelled` turns true, so it is
+        // looked at again this often. A release ends the wait at once.
+        const CANCEL_CHECK: Duration = Duration::from_millis(20);
+        let deadline = Instant::now() + limit;
+        let mut waited = false;
+        let mut table = self.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if cancelled() {
+                return None;
+            }
+            let conflict = table.held.iter().any(|(_, held, held_exclusive)| held == endpoint && (exclusive || *held_exclusive));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !conflict || remaining.is_zero() {
+                break;
+            }
+            waited = true;
+            table = self.released.wait_timeout(table, remaining.min(CANCEL_CHECK)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        table.last_token += 1;
+        let token = table.last_token;
+        table.held.push((token, endpoint.to_owned(), exclusive));
+        Some(EndpointClaim { claims: Arc::clone(self), token, waited })
+    }
+}
+
+impl EndpointClaim {
+    /// Whether another stream had to let go of the endpoint first.
+    pub fn waited(&self) -> bool {
+        self.waited
+    }
+}
+
+impl Drop for EndpointClaim {
+    fn drop(&mut self) {
+        self.claims.table.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held.retain(|(token, ..)| *token != self.token);
+        self.claims.released.notify_all();
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +360,23 @@ mod tests {
         assert!(!valid(&[unplugged, replacement]));
     }
 
+    /// AUD-13: an endpoint whose first format probe failed is listed with
+    /// zeros. Filling them in later is not a format change, so a stream
+    /// opened in between is not made to reopen.
+    #[test]
+    fn an_unread_mix_format_is_not_a_format_change() {
+        assert!(!format_changed((0, 0), (2, 48_000)));
+        assert!(!format_changed((2, 48_000), (0, 0)));
+        assert!(!format_changed((2, 48_000), (2, 48_000)));
+        assert!(format_changed((2, 48_000), (2, 44_100)));
+        assert!(format_changed((2, 48_000), (6, 48_000)));
+        let mut active = endpoint("a", "s", "capture", "Active");
+        active.channels = 2;
+        active.rate = 48_000;
+        let bind = DeviceBinding { id: "a".into(), stable_id: "s".into(), ..DeviceBinding::default() };
+        assert!(stream_still_selected(&[active], &bind, true, true, "", "a", 0, 0));
+    }
+
     #[test]
     fn transport_families() {
         assert_eq!(transport_family("VB-Audio Virtual Cable", true), "vbCable");
@@ -278,6 +385,59 @@ mod tests {
         assert_eq!(transport_family("Realtek(R) Audio", false), "physical");
         assert!(virtual_name("CABLE Output (VB-Audio Virtual Cable)"));
         assert!(!virtual_name("Headset Microphone"));
+    }
+
+    /// AUD-02: Direct on, then off. The stream for the new mode waits for
+    /// the old stream to let go, then goes ahead at once: it never has to
+    /// fail to open and sit out a retry delay (the shortest is 250 ms).
+    #[test]
+    fn a_mode_change_waits_for_the_old_stream_to_release_the_endpoint() {
+        let claims = Arc::new(EndpointClaims::default());
+        for (old_exclusive, new_exclusive) in [(false, true), (true, false)] {
+            let old = claims.acquire("{phones}", old_exclusive, Duration::from_secs(10), &|| false).unwrap();
+            assert!(!old.waited());
+            let registry = Arc::clone(&claims);
+            let new = std::thread::spawn(move || {
+                let claim = registry.acquire("{phones}", new_exclusive, Duration::from_secs(10), &|| false).unwrap();
+                (Instant::now(), claim)
+            });
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(!new.is_finished(), "the device is still held in the other mode");
+            let released = Instant::now();
+            drop(old);
+            let (acquired, claim) = new.join().unwrap();
+            assert!(claim.waited());
+            assert!(acquired.saturating_duration_since(released) < Duration::from_millis(200), "woken by the release, not by a retry delay");
+        }
+        assert!(claims.table.lock().unwrap().held.is_empty());
+    }
+
+    #[test]
+    fn streams_that_can_coexist_do_not_wait() {
+        let claims = Arc::new(EndpointClaims::default());
+        let limit = Duration::from_secs(10);
+        let started = Instant::now();
+        let shared = claims.acquire("{speakers}", false, limit, &|| false).unwrap();
+        let also_shared = claims.acquire("{speakers}", false, limit, &|| false).unwrap();
+        let other_device = claims.acquire("{phones}", true, limit, &|| false).unwrap();
+        assert!(!shared.waited() && !also_shared.waited() && !other_device.waited());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_waiting_stream_stops_waiting_when_cancelled_or_out_of_time() {
+        let claims = Arc::new(EndpointClaims::default());
+        let _held = claims.acquire("{phones}", true, Duration::ZERO, &|| false).unwrap();
+        // Stopped or reassigned while waiting: no claim, and promptly.
+        let started = Instant::now();
+        let cancel_at = started + Duration::from_millis(60);
+        assert!(claims.acquire("{phones}", false, Duration::from_secs(10), &|| Instant::now() >= cancel_at).is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The wait is bounded; after it the device itself decides.
+        let started = Instant::now();
+        let late = claims.acquire("{phones}", false, Duration::from_millis(80), &|| false).unwrap();
+        assert!(late.waited());
+        assert!(started.elapsed() >= Duration::from_millis(80));
     }
 
     #[test]
@@ -289,6 +449,12 @@ mod tests {
             Some("Choose a listening device here; use Virtual output for VAC")
         );
         assert_eq!(stream_endpoint_rejection(&vac, false, false, "vacLite"), None);
+        // Direct changes how a Listening output opens, not which devices it accepts.
+        let speakers = endpoint("s", "", "render", "Active");
+        for transport in ["listening", LISTENING_DIRECT] {
+            assert_eq!(stream_endpoint_rejection(&speakers, false, false, transport), None);
+            assert!(stream_endpoint_rejection(&vac, false, false, transport).is_some());
+        }
         let mic = endpoint("m", "", "capture", "Active");
         assert_eq!(stream_endpoint_rejection(&mic, true, true, ""), None);
         assert_eq!(

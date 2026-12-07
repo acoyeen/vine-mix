@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use vinemix_model::config::Configuration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HLOCAL, WAIT_OBJECT_0,
+    LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT};
 use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
@@ -197,21 +197,34 @@ fn owner_sid(handle: &OwnedHandle) -> Option<String> {
     converted
 }
 
+/// Whether an overlapped call was accepted and will complete later. Read from
+/// the error the call returned: the thread's last-error value can have been
+/// replaced by the time it is looked at.
+fn is_pending(error: &windows::core::Error) -> bool {
+    error.code() == ERROR_IO_PENDING.to_hresult()
+}
+
+/// The event every request waits on. Without one a wait fails at once and a
+/// request spins until its deadline, so a connection is not made.
+fn owned_event(created: windows::core::Result<HANDLE>) -> Result<OwnedHandle, String> {
+    created.map(OwnedHandle).map_err(|error| format!("The audio engine connection could not be prepared. {}", error.message()))
+}
+
 impl Connection {
     /// The user's real engine endpoint.
     pub fn new(expected: Expectations) -> Result<Self, String> {
-        Ok(Self::with_pipe(vinemix_platform::pipe_name()?, Some(expected)))
+        Self::with_pipe(vinemix_platform::pipe_name()?, Some(expected))
     }
 
     /// A private endpoint (tests). Identity checks are skipped.
-    pub fn with_pipe(pipe_name: String, expected: Option<Expectations>) -> Self {
-        // SAFETY: anonymous manual-reset event; owned below.
-        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.unwrap_or_default();
-        Self {
+    pub fn with_pipe(pipe_name: String, expected: Option<Expectations>) -> Result<Self, String> {
+        // SAFETY: anonymous manual-reset event; owned by the result.
+        let event = owned_event(unsafe { CreateEventW(None, true, false, PCWSTR::null()) })?;
+        Ok(Self {
             pipe_name,
             expected,
             pipe: None,
-            event: OwnedHandle(event),
+            event,
             identity_verified: false,
             physical_settings: None,
             server_pid: 0,
@@ -222,7 +235,7 @@ impl Connection {
             interest: None,
             persist: true,
             persist_next: true,
-        }
+        })
     }
 
     /// Setting the returned flag cancels any request in progress and
@@ -323,8 +336,7 @@ impl Connection {
         let mut count = 0u32;
         match start(&mut operation, &mut count) {
             Ok(()) => return Ok(count),
-            // SAFETY: trivial Win32 call.
-            Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => {}
+            Err(error) if is_pending(&error) => {}
             Err(error) => return Err(ConnectionError::Io(format!("The audio engine connection failed. {}", error.message()))),
         }
         loop {
@@ -397,7 +409,7 @@ impl Connection {
             }
         }
         let response = protocol::parse_response_cached(&frame.bytes, &mut self.cache).map_err(ConnectionError::InvalidData)?;
-        if response.protocol_version != 1 || response.request_id != id {
+        if response.protocol_version != vinemix_ipc::VERSION || response.request_id != id {
             return Err(ConnectionError::InvalidData("The engine control protocol did not match this application.".into()));
         }
         if let (Some(expected), Some(snapshot)) = (&self.expected, &response.snapshot) {
@@ -406,7 +418,7 @@ impl Connection {
                     "The engine uses a different workspace. Quit the current session before opening another settings file.".into(),
                 ));
             }
-            if snapshot.engine_protocol_version != 1
+            if snapshot.engine_protocol_version != vinemix_ipc::VERSION
                 || snapshot.engine_version != expected.release_version
                 || snapshot.engine_pid != self.server_pid
                 || !text::same_path(std::path::Path::new(&snapshot.executable_path), &expected.engine_path)
@@ -471,8 +483,8 @@ impl Connection {
         if self.pipe.is_none() {
             self.connect(deadline)?;
         }
-        if self.expected.is_some() && !self.identity_verified && command != "snapshot" {
-            let handshake = self.exchange("snapshot", None, None, deadline)?;
+        if self.expected.is_some() && !self.identity_verified && command != vinemix_ipc::command::SNAPSHOT {
+            let handshake = self.exchange(vinemix_ipc::command::SNAPSHOT, None, None, deadline)?;
             if !handshake.ok || handshake.snapshot.is_none() || !self.identity_verified {
                 return Err(ConnectionError::Io("The engine did not verify its workspace before the requested action.".into()));
             }
@@ -498,6 +510,30 @@ pub(crate) fn normalize_physical(path: &str) -> String {
 #[cfg(test)]
 mod reply_frame_tests {
     use super::*;
+
+    /// AUD-16: the answer comes from the returned error, whatever the
+    /// thread's last-error value has become since.
+    #[test]
+    fn a_pending_operation_is_recognised_from_the_returned_error() {
+        use windows::Win32::Foundation::{SetLastError, ERROR_BROKEN_PIPE, ERROR_SUCCESS};
+        let pending = windows::core::Error::from_hresult(ERROR_IO_PENDING.to_hresult());
+        let broken = windows::core::Error::from_hresult(ERROR_BROKEN_PIPE.to_hresult());
+        for last in [ERROR_SUCCESS, ERROR_IO_PENDING] {
+            // SAFETY: sets this thread's last-error value only.
+            unsafe { SetLastError(last) };
+            assert!(is_pending(&pending));
+            assert!(!is_pending(&broken));
+        }
+    }
+
+    /// AUD-17: a failed event is an error, not a connection built on a null
+    /// handle.
+    #[test]
+    fn a_connection_is_not_made_without_its_event() {
+        let failed = windows::core::Error::from_hresult(windows::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY.to_hresult());
+        assert!(owned_event(Err(failed)).is_err_and(|message| message.starts_with("The audio engine connection could not be prepared.")));
+        assert!(!Connection::with_pipe(r"\\.\pipe\vinemix-test-absent".into(), None).unwrap().event.0.is_invalid());
+    }
 
     #[test]
     fn unresolved_remote_path_cannot_match_a_verified_desktop() {

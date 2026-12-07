@@ -185,7 +185,7 @@ section is a proposal. Build and verification steps for what exists are in
 |---|---|---|
 | Renderer (1, 6.2, 8) | egui with eframe and wgpu | egui and eframe 0.37 with the glow (OpenGL) backend and AccessKit. No wgpu. |
 | UI tests (6.3) | `egui_kittest` driving the UI through AccessKit, with wgpu snapshot images | An in-crate headless harness (`crates/vinemix-ui/src/ui/test_support.rs`, `app_tests.rs`) that runs the real `App` with synthetic input and reads the AccessKit tree. No image snapshots. |
-| Engine and desktop protocol (1, 5.4, O3) | Protocol version 2: negotiation, pushed telemetry, id-based edit patches | Protocol version 1, request and reply. The desktop polls about 30 times a second while visible and once a second otherwise. Two optional request fields, added 10 November 2026, let the engine leave an unchanged configuration and device list out of a reply and skip display-only work ([CONTROL_PROTOCOL.md](CONTROL_PROTOCOL.md)). Nothing is pushed and edits send the whole configuration. `vinemix-ipc` contains no code. |
+| Engine and desktop protocol (1, 5.4, O3) | Protocol version 2: negotiation, pushed telemetry, id-based edit patches | Protocol version 1, request and reply. The desktop polls about 30 times a second while visible and once a second otherwise. Two optional request fields, added 10 November 2026, let the engine leave an unchanged configuration and device list out of a reply and skip display-only work ([CONTROL_PROTOCOL.md](CONTROL_PROTOCOL.md)). Nothing is pushed and edits send the whole configuration. `vinemix-ipc` holds the protocol version and the field, command and error-code names that both ends use; the pipe server stays in `vinemix-engine` and the client in `vinemix-ui`. |
 | Parameter edits (5.1, O1) | A `ParamBlock` triple-buffer mailbox; no `Runtime` per edit | No mailbox. Since 10 November 2026 an edit that changes only parameters reuses the running `GraphProcessor` and retargets it in place: no DSP state is allocated or transferred. A new `Runtime` object is still built and published for every accepted edit. A change to nodes, cables or streams still builds and adopts a new processor. |
 | Engine persistence (5.5, O2) | A write-behind persistence thread | Not built. The engine still commits each accepted configuration durably before it replies. The desktop's own preferences file is written by a background, coalescing writer (10 November 2026). |
 | Telemetry lock (O3) | Read telemetry from atomics without the configuration mutex | The snapshot copies what it needs under the lock, then runs spectrum analysis and builds the JSON after releasing it. |
@@ -672,7 +672,7 @@ latency work.
 | UI accessibility regressions vs WPF automation peers | Medium | AccessKit for every custom widget; Narrator/NVDA checklist per slice |
 | egui visual fidelity vs current design | Medium | Theme tokens from `ConsoleTheme`; snapshot tests from the existing design-QA renders |
 | Pure-Rust denoiser sounds different | Medium | FFI parity path ships first; pure ports gated on metrics + listening |
-| Scope creep (new features during port) | High | Parity phases accept bug-for-bug compatibility; new ideas go to `docs/IDEAS.md` |
+| Scope creep (new features during port) | High | Parity phases accept bug-for-bug compatibility; new ideas go to `docs/ideas/IDEAS.md` |
 
 ## 13. Decisions needed from the maintainer
 

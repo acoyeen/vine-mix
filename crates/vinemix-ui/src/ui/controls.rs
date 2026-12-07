@@ -114,6 +114,8 @@ pub enum Item {
     VirtualDevice,
     Device,
     Mono,
+    /// Listening outputs: exclusive playback, absent from other programs' captures.
+    Direct,
     App,
     Choice(ChoiceKey),
     /// A 12 pt SemiBold caption.
@@ -279,9 +281,7 @@ pub fn items(node: &GraphNode) -> Vec<Item> {
     }
     if matches!(kind, "microphone" | "output") {
         items.push(Item::Device);
-        if kind == "microphone" {
-            items.push(Item::Mono);
-        }
+        items.push(if kind == "microphone" { Item::Mono } else { Item::Direct });
     }
     if kind == "appInput" {
         items.push(Item::App);

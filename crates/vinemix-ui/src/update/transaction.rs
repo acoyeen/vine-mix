@@ -113,7 +113,7 @@ pub fn verify(transaction_path: &Path, trust: Option<&Trust>, root_override: Opt
         || data.engine.as_ref().is_some_and(|e| !identity_ok(e))
         || SemanticVersion::parse(&data.current_version).is_none()
         || SemanticVersion::parse(&data.version).is_none()
-        || !files::equal_hash(&data.envelope_sha256, &data.envelope_sha256)
+        || !files::is_hash(&data.envelope_sha256)
         || data.created_utc > UtcTime::now().plus_seconds(300)
     {
         return Err("The update handoff is malformed.".into());
@@ -178,7 +178,7 @@ fn valid_backup(backup: Option<&super::model::Backup>) -> Result<()> {
                 || file.path.chars().count() > 240
                 || file.size < 0
                 || file.size > MAXIMUM_ASSET_BYTES
-                || !files::equal_hash(&file.sha256, &file.sha256)
+                || !files::is_hash(&file.sha256)
                 || !seen.insert(file.path.to_lowercase())
         })
     {
@@ -200,7 +200,7 @@ pub fn read_journal(context: &Verified) -> Result<Journal> {
         || !identity(&journal.setup_process)
         || !identity(&journal.smoke_process)
         || !identity(&journal.candidate_process)
-        || journal.candidate_engine_sha256.as_ref().is_some_and(|h| !files::equal_hash(h, h))
+        || journal.candidate_engine_sha256.as_ref().is_some_and(|h| !files::is_hash(h))
     {
         return Err("The update journal is malformed.".into());
     }
@@ -272,48 +272,53 @@ pub fn find_pending(trust: Option<&Trust>, root_override: Option<&Path>, is_live
         directories.push(path);
     }
     for directory in directories {
-        let result = (|| -> Result<Option<Pending>> {
-            files::require_private(&directory)?;
-            let history_path = directory.join("journal.json");
-            files::require_private(&history_path)?;
-            let history: Journal = files::read_json(&history_path, 8 * 1024 * 1024)?;
-            if history.phase.terminal() {
-                return Ok(None);
-            }
-            let context = verify(&directory.join("transaction.json"), trust, Some(&root))?;
-            let journal = read_journal(&context)?;
-            if journal.phase.terminal() {
-                return Ok(None);
-            }
-            let committed = try_signal(&context, "commit.json")?.is_some();
-            let precommit = matches!(journal.phase, Phase::Prepared | Phase::Ready);
-            if precommit && !committed && is_live(&context.data.parent) {
-                return Ok(None);
-            }
-            let phase = if precommit && committed { Phase::Committed } else { journal.phase };
-            Ok(Some(Pending {
-                transaction_path: context.transaction_path(),
-                version: context.data.version.clone(),
-                phase,
-                message: journal.message.clone(),
-                can_resume: (committed || !precommit)
-                    && journal.attempts < 3
-                    && (journal.phase != Phase::RecoveryRequired || journal.resume_phase.is_some()),
-            }))
-        })();
-        match result {
-            Ok(Some(item)) => pending.push(item),
-            Ok(None) => {}
-            Err(_) => pending.push(Pending {
-                transaction_path: directory.join("transaction.json"),
-                version: "unknown".into(),
-                phase: Phase::RecoveryRequired,
-                message: "Update recovery information could not be verified. Keep this folder for manual repair.".into(),
-                can_resume: false,
-            }),
-        }
+        pending.extend(inspect(&directory, trust, &root, is_live));
     }
     Ok(pending)
+}
+
+/// What one transaction folder still asks of startup recovery, if anything.
+pub(super) fn inspect(directory: &Path, trust: Option<&Trust>, root: &Path, is_live: &dyn Fn(&ProcessIdentity) -> bool) -> Option<Pending> {
+    let result = (|| -> Result<Option<Pending>> {
+        files::require_private(directory)?;
+        let history_path = directory.join("journal.json");
+        files::require_private(&history_path)?;
+        let history: Journal = files::read_json(&history_path, 8 * 1024 * 1024)?;
+        if history.phase.terminal() {
+            return Ok(None);
+        }
+        let context = verify(&directory.join("transaction.json"), trust, Some(root))?;
+        let journal = read_journal(&context)?;
+        if journal.phase.terminal() {
+            return Ok(None);
+        }
+        let committed = try_signal(&context, "commit.json")?.is_some();
+        let precommit = matches!(journal.phase, Phase::Prepared | Phase::Ready);
+        if precommit && !committed && is_live(&context.data.parent) {
+            return Ok(None);
+        }
+        let phase = if precommit && committed { Phase::Committed } else { journal.phase };
+        Ok(Some(Pending {
+            transaction_path: context.transaction_path(),
+            version: context.data.version.clone(),
+            phase,
+            message: journal.message.clone(),
+            can_resume: (committed || !precommit) && journal.attempts < 3 && (journal.phase != Phase::RecoveryRequired || journal.resume_phase.is_some()),
+        }))
+    })();
+    match result {
+        Ok(item) => item,
+        // Housekeeping in a running VineMix took a finished update while it
+        // was being read here (`prune`). Only finished ones are ever taken.
+        Err(_) if std::fs::symlink_metadata(directory).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => None,
+        Err(_) => Some(Pending {
+            transaction_path: directory.join("transaction.json"),
+            version: "unknown".into(),
+            phase: Phase::RecoveryRequired,
+            message: "Update recovery information could not be verified. Keep this folder for manual repair.".into(),
+            can_resume: false,
+        }),
+    }
 }
 
 /// Restarts the worker for an interrupted, committed transaction (`Resume`).

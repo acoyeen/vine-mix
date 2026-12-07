@@ -158,10 +158,10 @@ fn rows(can_edit: bool, can_restart: bool) -> Vec<Row> {
             act: Act::Updates,
         },
         Check {
-            label: "Automatically check for updates",
-            tip: "Automatically check for updates\nChecks daily. You choose when to download and install.",
-            help: "Check daily while VineMix is running, with automatic retries after failed checks. Turning this on checks shortly. Downloads and installation require your choice.",
-            enabled: true,
+            label: "Automatically download updates",
+            tip: super::super::updates::automatic_help(),
+            help: "Check at startup and download verified updates in the background. Choose Restart to update in the header when you can pause audio.",
+            enabled: vinemix_platform::development_instance().is_none(),
             pref: Pref::AutoUpdates,
         },
         Separator,
@@ -226,7 +226,7 @@ impl App {
             Pref::Disconnected => mixer.device_visibility().disconnected,
             Pref::Advanced => mixer.device_visibility().advanced,
             Pref::Startup => mixer.start_at_login(),
-            Pref::AutoUpdates => mixer.automatically_check_for_updates(),
+            Pref::AutoUpdates => mixer.automatically_download_updates(),
         }
     }
 
@@ -254,9 +254,7 @@ impl App {
             }
             Pref::Startup => mixer.set_start_at_login(value),
             Pref::AutoUpdates => {
-                mixer.set_automatically_check_for_updates(value);
-                drop(mixer);
-                self.updates.preference_changed(value);
+                self.updates.set_automatic_downloads(&mut mixer, value);
             }
         }
     }

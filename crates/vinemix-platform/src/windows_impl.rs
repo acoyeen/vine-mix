@@ -22,6 +22,14 @@ fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// The `TOKEN_USER` at the start of what `GetTokenInformation` wrote, when
+/// it wrote a whole one.
+fn token_user(storage: &[u64], written: u32) -> Option<&TOKEN_USER> {
+    let written = written as usize;
+    // SAFETY: a whole TOKEN_USER lies inside the 8-byte-aligned storage.
+    (written >= std::mem::size_of::<TOKEN_USER>() && written <= std::mem::size_of_val(storage)).then(|| unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() })
+}
+
 /// The signed-in user's SID string (`S-1-5-21-...`).
 pub fn current_user_sid() -> Result<String, String> {
     // SAFETY: token handle closed below; buffers sized by the first call.
@@ -31,10 +39,11 @@ pub fn current_user_sid() -> Result<String, String> {
         let mut bytes = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut bytes);
         let mut storage = vec![0u64; (bytes as usize).div_ceil(8)];
-        let read = GetTokenInformation(token, TokenUser, Some(storage.as_mut_ptr().cast()), bytes, &mut bytes);
+        let mut written = 0u32;
+        let read = GetTokenInformation(token, TokenUser, Some(storage.as_mut_ptr().cast()), bytes, &mut written);
         let _ = CloseHandle(token);
         read.map_err(|_| "Cannot read the current Windows user.")?;
-        let user = &*(storage.as_ptr().cast::<TOKEN_USER>());
+        let user = token_user(&storage, written).ok_or("Cannot read the current Windows user.")?;
         let mut sid = PWSTR::null();
         ConvertSidToStringSidW(user.User.Sid, &mut sid).map_err(|_| "Cannot format the current Windows user.")?;
         let text = sid.to_string().map_err(|_| "Cannot format the current Windows user.");
@@ -305,6 +314,23 @@ mod data_directory_tests {
             let result = application_data_directory_from(unusable.clone(), None);
             assert!(result.is_err(), "{unusable:?} must not resolve, got {result:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    /// N-29: a short answer is not read as a `TOKEN_USER`.
+    #[test]
+    fn a_short_token_answer_is_refused() {
+        let size = std::mem::size_of::<TOKEN_USER>() as u32;
+        let storage = [0u64; 8];
+        assert!(token_user(&storage, size).is_some());
+        assert!(token_user(&storage, size - 1).is_none());
+        assert!(token_user(&[], 0).is_none());
+        assert!(token_user(&storage[..1], size).is_none(), "more than the storage holds");
+        assert!(current_user_sid().unwrap().starts_with("S-1-"));
     }
 }
 

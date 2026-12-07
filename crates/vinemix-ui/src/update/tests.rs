@@ -285,6 +285,18 @@ fn locked_standalone_launcher_stays_intact_and_reports_windows_error() {
     assert_eq!(fixture.target(), NEW);
 }
 
+/// N-25: the launcher was replaced; failing to put Read-only back on the
+/// retained old file must not turn that into a recovery.
+#[test]
+fn a_replaced_launcher_is_not_failed_by_its_attribute_restore() {
+    let restore = || Err::<(), String>("The original launcher's attributes could not be restored.".into());
+    assert_eq!(worker::replace_outcome(Ok(()), restore()), Ok(()));
+    assert_eq!(worker::replace_outcome(Ok(()), Ok(())), Ok(()));
+    let failed = worker::replace_outcome(Err("The standalone application could not be replaced.".into()), restore()).unwrap_err();
+    assert!(failed.contains("could not be replaced") && failed.contains("could not be restored"), "{failed}");
+    assert_eq!(worker::replace_outcome(Err("not replaced".into()), Ok(())), Err("not replaced".into()));
+}
+
 #[test]
 fn tampered_asset_is_rejected_before_any_effect() {
     let fixture = Fixture::new("tamper");
@@ -383,6 +395,20 @@ fn malformed_journal_is_contained() {
     let pending = transaction::find_pending(Some(&fixture.trust), Some(&fixture.root), &|_| true).unwrap();
     assert_eq!(pending.len(), 1);
     assert!(!pending[0].can_resume, "malformed metadata never resumes automatically");
+}
+
+/// AUD-04: housekeeping may take a finished update between the listing of
+/// the update folder and the reading of that entry. It is not a recovery.
+#[test]
+fn a_transaction_removed_while_startup_reads_it_is_not_pending() {
+    let fixture = Fixture::new("vanished");
+    let gone = fixture.root.join("0".repeat(32));
+    assert!(transaction::inspect(&gone, Some(&fixture.trust), &fixture.root, &|_| true).is_none());
+    // One that is there and cannot be read still asks for manual repair.
+    files::create_private_directory(&gone).unwrap();
+    let unreadable = transaction::inspect(&gone, Some(&fixture.trust), &fixture.root, &|_| true).unwrap();
+    assert_eq!(unreadable.phase, Phase::RecoveryRequired);
+    assert!(!unreadable.can_resume);
 }
 
 #[test]

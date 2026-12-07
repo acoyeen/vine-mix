@@ -17,11 +17,12 @@
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use serde_json::Value;
+use vinemix_ipc::{part, snapshot as field};
 use vinemix_dsp::{live_spectrum, GraphProcessor, SpectrumConsumer, SpectrumProducer};
 use vinemix_model::config::{Configuration, DeviceBinding, GraphNode};
 use vinemix_model::identity;
@@ -32,9 +33,10 @@ use vinemix_model::status::{ApplicationInfo, Endpoint, EngineStatus, NodeStatus,
 use vinemix_model::validate::validate_and_compile;
 use vinemix_model::GraphKind;
 use vinemix_rt::{frame_queue, CaptureBufferReader, Consumer, Frame, MixClock, Producer, QUANTUM_FRAMES, SAMPLE_RATE};
+use vinemix_wasapi::policy::LISTENING_DIRECT;
 use vinemix_wasapi::{enumerate_audio_applications, process_capture_available, AudioWorker, DeviceCatalog, ProcessCaptureWorker, QueueEnd};
 
-use crate::store::{ConfigurationStore, StoreError};
+use crate::store::{ConfigurationStore, PendingSave, StoreError};
 
 /// Bound on pending Echo histories (each ~6 MB) awaiting adoption.
 const MAXIMUM_PENDING_ECHO_HISTORY_BYTES: usize = 256 * 1024 * 1024;
@@ -115,11 +117,27 @@ struct OutputTarget {
     unavailable: PathState,
 }
 
-fn resolve_output(node: &GraphNode, devices: &[Endpoint]) -> OutputTarget {
+/// The endpoints that Listening outputs with Direct on resolve to. Output
+/// nodes sharing a device share one stream, so Direct on any of them makes
+/// the device direct for all of them.
+fn direct_endpoints(nodes: &[GraphNode], devices: &[Endpoint]) -> Vec<String> {
+    let mut direct: Vec<String> = Vec::new();
+    for node in nodes.iter().filter(|n| n.kind == "output" && n.direct) {
+        if let identity::Resolution::Active(endpoint, _) = identity::resolve(devices, &node.device, "render") {
+            if !direct.contains(&endpoint.id) {
+                direct.push(endpoint.id.clone());
+            }
+        }
+    }
+    direct
+}
+
+fn resolve_output(node: &GraphNode, devices: &[Endpoint], direct: &[String]) -> OutputTarget {
     let assigned = node.device.assigned();
+    let listening = if node.direct { LISTENING_DIRECT } else { "listening" };
     let mut result = OutputTarget {
         endpoint_id: String::new(),
-        transport: if node.kind == "virtualOutput" { "vacLite".into() } else { "listening".into() },
+        transport: if node.kind == "virtualOutput" { "vacLite".into() } else { listening.into() },
         unavailable: PathState::with(
             if assigned { "Waiting" } else { "Unassigned" },
             if assigned { "Waiting for device" } else { "" },
@@ -160,6 +178,9 @@ fn resolve_output(node: &GraphNode, devices: &[Endpoint]) -> OutputTarget {
         return result;
     }
     result.endpoint_id.clone_from(&matched.id);
+    if node.kind == "output" && direct.contains(&matched.id) {
+        result.transport = LISTENING_DIRECT.into();
+    }
     result
 }
 
@@ -196,7 +217,9 @@ impl Port {
             .map_err(failed)?;
             (Some(worker), None, Some(AudioCell::new(consumer)), None)
         } else {
-            let transport = if kind == GraphKind::VirtualOutput { "vacLite" } else { "listening" };
+            // The resolved target decides shared or exclusive playback.
+            let fallback = if kind == GraphKind::VirtualOutput { "vacLite" } else { "listening" };
+            let transport = output.as_ref().map_or(fallback, |target| target.transport.as_str());
             let worker =
                 AudioWorker::new(false, QueueEnd::Render(consumer), monitor.clone(), catalog.clone(), transport).map_err(failed)?;
             (Some(worker), None, None, Some(AudioCell::new(producer)))
@@ -292,42 +315,88 @@ impl Port {
     }
 }
 
+/// Audio frames in one meter hold window (50 ms). A reader sees the largest
+/// value of the last one to two windows, so polling at least that often
+/// misses no peak.
+const HOLD_FRAMES: u64 = SAMPLE_RATE as u64 / 20;
+
+fn hold_window(audio_frames: u64) -> u32 {
+    (audio_frames / HOLD_FRAMES) as u32
+}
+
+/// A meter value the mixer raises and any number of clients read. Reading
+/// changes nothing, so one client cannot take a peak from another; a value
+/// simply ages out. Each slot holds the maximum of one window, tagged with
+/// that window so that a slot the mixer has stopped writing reads as empty.
+#[derive(Debug)]
+struct Held {
+    slots: [AtomicU64; 2],
+    floor: f32,
+}
+
+impl Held {
+    fn new(floor: f32) -> Self {
+        let empty = || AtomicU64::new(Self::pack(0, floor));
+        Self { slots: [empty(), empty()], floor }
+    }
+
+    fn pack(window: u32, value: f32) -> u64 {
+        u64::from(window) << 32 | u64::from(value.to_bits())
+    }
+
+    fn unpack(slot: u64) -> (u32, f32) {
+        ((slot >> 32) as u32, f32::from_bits(slot as u32))
+    }
+
+    /// Mixer thread only.
+    fn raise(&self, window: u32, value: f32) {
+        let slot = &self.slots[(window & 1) as usize];
+        let (held_window, held) = Self::unpack(slot.load(Ordering::Relaxed));
+        if held_window != window || held < value {
+            slot.store(Self::pack(window, value), Ordering::Relaxed);
+        }
+    }
+
+    /// Mixer thread only.
+    fn clear(&self) {
+        for slot in &self.slots {
+            slot.store(Self::pack(0, self.floor), Ordering::Relaxed);
+        }
+    }
+
+    fn read(&self, window: u32) -> f32 {
+        self.slots.iter().fold(self.floor, |highest, slot| {
+            let (held_window, held) = Self::unpack(slot.load(Ordering::Relaxed));
+            // The mixer may already be one window ahead of the reader.
+            let age = window.wrapping_sub(held_window) as i32;
+            if age <= 1 { highest.max(held) } else { highest }
+        })
+    }
+}
+
 /// Lock-free per-node meters, held across runtimes by node id.
 #[derive(Debug)]
 struct Meter {
-    peak_left: AtomicU32,
-    peak_right: AtomicU32,
-    gain_reduction_db: AtomicU32,
-    detector_db: AtomicU32,
+    peak_left: Held,
+    peak_right: Held,
+    gain_reduction_db: Held,
+    detector_db: Held,
     dynamics_frame: AtomicU64,
-    clipped: AtomicBool,
+    /// 1.0 while a clip is held.
+    clipped: Held,
 }
 
 impl Default for Meter {
     fn default() -> Self {
         Self {
-            peak_left: AtomicU32::new(0f32.to_bits()),
-            peak_right: AtomicU32::new(0f32.to_bits()),
-            gain_reduction_db: AtomicU32::new(0f32.to_bits()),
-            detector_db: AtomicU32::new((-96f32).to_bits()),
+            peak_left: Held::new(0.0),
+            peak_right: Held::new(0.0),
+            gain_reduction_db: Held::new(0.0),
+            detector_db: Held::new(-96.0),
             dynamics_frame: AtomicU64::new(0),
-            clipped: AtomicBool::new(false),
+            clipped: Held::new(0.0),
         }
     }
-}
-
-fn raise_peak(target: &AtomicU32, value: f32) {
-    let mut previous = target.load(Ordering::Relaxed);
-    while f32::from_bits(previous) < value {
-        match target.compare_exchange_weak(previous, value.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(actual) => previous = actual,
-        }
-    }
-}
-
-fn exchange(target: &AtomicU32, value: f32) -> f32 {
-    f32::from_bits(target.swap(value.to_bits(), Ordering::Relaxed))
 }
 
 /// An EQ node's analyser: the mixer feeds the producer, snapshots read.
@@ -428,9 +497,20 @@ struct Inner {
     applications_wanted_until: AtomicU64,
     /// Wakes maintenance when interest in the application list resumes.
     maintenance_wake: vinemix_wasapi::win::Event,
+    /// Set by the mixer when it moves to a newer runtime: maintenance then
+    /// retires the older ones without waiting for its next pass.
+    retire_wake: vinemix_wasapi::win::Event,
     /// The settings file's physical location, refreshed by maintenance so
     /// that snapshots never open the file while holding the state lock.
     physical_settings: Mutex<Option<String>>,
+    /// Held by whatever replaces the configuration or writes the settings
+    /// file, so that the file can be written with the state lock released.
+    /// Taken before `state`, never while holding it.
+    commit: Mutex<()>,
+    /// Runtimes that are no longer used. Dropping one stops its streams,
+    /// which joins their threads and can block in a driver, so maintenance
+    /// drops them with no lock held (see `discard` and `dispose`).
+    retired: Mutex<Vec<Box<dyn Send>>>,
     log: crate::log::Log,
     started: AtomicBool,
 }
@@ -449,6 +529,23 @@ impl std::fmt::Debug for Engine {
 
 fn lock(inner: &Inner) -> MutexGuard<'_, ConfigState> {
     inner.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn commit(inner: &Inner) -> MutexGuard<'_, ()> {
+    inner.commit.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hands something whose drop may block to maintenance.
+fn discard(inner: &Inner, item: Box<dyn Send>) {
+    inner.retired.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+    inner.retire_wake.set();
+}
+
+/// Drops what [`discard`] queued. The caller holds no lock: a stream that
+/// hangs while stopping then delays only this thread.
+fn dispose(inner: &Inner) {
+    let retired = std::mem::take(&mut *inner.retired.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(retired);
 }
 
 fn qpc() -> i64 {
@@ -497,7 +594,10 @@ impl Engine {
             created: std::time::Instant::now(),
             applications_wanted_until: AtomicU64::new(0),
             maintenance_wake: vinemix_wasapi::win::Event::new(false).map_err(|_| message("Cannot create the maintenance event."))?,
+            retire_wake: vinemix_wasapi::win::Event::new(false).map_err(|_| message("Cannot create the maintenance event."))?,
             physical_settings: Mutex::new(physical_settings),
+            commit: Mutex::new(()),
+            retired: Mutex::new(Vec::new()),
             log: crate::log::Log::new(log_path),
             started: AtomicBool::new(false),
         });
@@ -518,6 +618,7 @@ impl Engine {
         inner.stop_event.reset();
         let result = (|| -> Result<(), EngineError> {
             {
+                let _commit = commit(inner);
                 let mut state = lock(inner);
                 if state.store.writable() {
                     let plan = compile_graph(&state.configuration.graph)?;
@@ -570,11 +671,16 @@ impl Engine {
             let _ = thread.join();
         }
         self.flush_logged();
-        let mut state = lock(&self.inner);
-        self.inner.published.store(std::ptr::null_mut(), Ordering::Release);
-        // Shared ports stop and join here, never on the mixer thread.
-        state.runtimes.clear();
-        self.inner.started.store(false, Ordering::Release);
+        let runtimes = {
+            let mut state = lock(&self.inner);
+            self.inner.published.store(std::ptr::null_mut(), Ordering::Release);
+            self.inner.started.store(false, Ordering::Release);
+            std::mem::take(&mut state.runtimes)
+        };
+        // Shared ports stop and join here, never on the mixer thread and
+        // never under the state lock.
+        drop(runtimes);
+        dispose(&self.inner);
     }
 
     /// Called once by the engine executable. Embedded and test engines leave
@@ -599,10 +705,24 @@ impl Engine {
     /// one persisting configure when the drag ends. Whatever is still
     /// unwritten is written by [`flush`](Self::flush), which runs when the
     /// client disconnects and when the engine stops.
-    pub fn configure(&self, mut config: Configuration, expected_revision: u64, persist: bool) -> Result<(), EngineError> {
+    pub fn configure(&self, config: Configuration, expected_revision: u64, persist: bool) -> Result<(), EngineError> {
+        self.configure_with(config, expected_revision, persist, PendingSave::write)
+    }
+
+    /// [`configure`](Self::configure) with the settings write supplied by
+    /// the caller. `write` runs with the state lock released: snapshots and
+    /// maintenance carry on while slow storage is syncing.
+    fn configure_with(
+        &self,
+        mut config: Configuration,
+        expected_revision: u64,
+        persist: bool,
+        write: impl FnOnce(&PendingSave) -> Result<(), StoreError>,
+    ) -> Result<(), EngineError> {
         let inner = &*self.inner;
+        let _commit = commit(inner);
+        verify_workspace_location(inner)?;
         let mut state = lock(inner);
-        verify_workspace_location(&state.store)?;
         if !state.store.writable() {
             return Err(message("Choose workspace recovery before changing the configuration."));
         }
@@ -626,11 +746,12 @@ impl Engine {
         // SAFETY: published runtimes are owned by `state.runtimes`, which we hold.
         let current = unsafe { current.as_ref() };
         let same_plan = current.is_some_and(|c| c.plan == plan);
+        let direct = direct_endpoints(&config.graph.nodes, &devices);
         // Every stream the published runtime uses is still the right one.
         let ports_unchanged = current.is_some_and(|c| {
             (same_plan || same_indexing(&c.plan, &plan)) && {
                 plan.nodes.iter().enumerate().all(|(i, node)| {
-                    let target = node.kind.is_sink().then(|| resolve_output(&config.graph.nodes[i], &devices));
+                    let target = node.kind.is_sink().then(|| resolve_output(&config.graph.nodes[i], &devices, &direct));
                     c.ports[i].as_ref().is_none_or(|port| port.matches(&config.graph.nodes[i], target.as_ref()))
                 })
             }
@@ -639,9 +760,23 @@ impl Engine {
         // A parameter edit (same nodes, cables and streams) keeps the
         // processor: no effect storage is allocated and no state is copied.
         let share = if ports_unchanged { current.map(|c| c.processor.clone()) } else { None };
+        // Checked and serialised here, written below with the lock released.
+        let pending = if persist { Some(state.store.prepare_save(validated)?) } else { None };
         let runtime = if audio_unchanged { None } else { Some(prepare(inner, &mut state, &config, plan, share, &devices)?) };
-        if persist {
-            state.store.save_validated(validated)?;
+        drop(state);
+        if let Some(pending) = &pending
+            && let Err(error) = write(pending)
+        {
+            if let Some(runtime) = runtime {
+                discard(inner, runtime);
+            }
+            return Err(error.into());
+        }
+        // `commit` is still held: nothing else has replaced the configuration,
+        // published a runtime or touched the store since the checks above.
+        let mut state = lock(inner);
+        if pending.is_some() {
+            state.store.finish_save();
             state.unsaved = false;
         } else {
             state.unsaved = true;
@@ -658,15 +793,25 @@ impl Engine {
 
     /// Writes a configuration that was applied with `persist: false`.
     pub fn flush(&self) -> Result<(), EngineError> {
-        let mut state = lock(&self.inner);
-        if !state.unsaved {
-            return Ok(());
-        }
-        if state.store.writable() {
-            verify_workspace_location(&state.store)?;
-            let configuration = state.configuration.clone();
-            state.store.save(&configuration)?;
-        }
+        let inner = &*self.inner;
+        let _commit = commit(inner);
+        let configuration = {
+            let mut state = lock(inner);
+            if !state.unsaved {
+                return Ok(());
+            }
+            if !state.store.writable() {
+                state.unsaved = false;
+                return Ok(());
+            }
+            state.configuration.clone()
+        };
+        verify_workspace_location(inner)?;
+        let (validated, _) = validate_and_compile(&configuration)?;
+        let pending = lock(inner).store.prepare_save(validated)?;
+        pending.write()?;
+        let mut state = lock(inner);
+        state.store.finish_save();
         state.unsaved = false;
         Ok(())
     }
@@ -681,13 +826,14 @@ impl Engine {
 
     /// Re-enumerates devices and reopens every stream.
     pub fn retry(&self) {
-        retry(&self.inner);
+        reopen(&self.inner, Reopen::All);
     }
 
     pub fn recover(&self, action: &str) -> Result<(), EngineError> {
         let inner = &*self.inner;
+        let _commit = commit(inner);
+        verify_workspace_location(inner)?;
         let mut state = lock(inner);
-        verify_workspace_location(&state.store)?;
         let recovered = state.store.recover(action)?;
         state.configuration = recovered;
         state.unsaved = false;
@@ -733,7 +879,7 @@ impl Engine {
         applications_wanted(&self.inner)
     }
 
-    /// The configuration revision and load state, cheaply.
+    /// The configuration revision, without building a snapshot.
     pub fn revision(&self) -> u64 {
         lock(&self.inner).configuration.revision
     }
@@ -750,13 +896,28 @@ fn request_stop(inner: &Inner) {
     inner.stop_event.set();
 }
 
-fn retry(inner: &Inner) {
+/// Which streams a re-enumeration reopens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reopen {
+    /// An explicit retry.
+    All,
+    /// After the machine woke: a stream that is running, or on its way
+    /// there, is not interrupted a second time.
+    Faulted,
+}
+
+/// A stream that stopped on an error or is waiting for its device.
+fn shows_fault(state: &str) -> bool {
+    matches!(state, "Error" | "Waiting")
+}
+
+fn reopen(inner: &Inner, which: Reopen) {
     inner.catalog.refresh();
     let state = lock(inner);
     let mut visited: HashSet<*const Port> = HashSet::new();
     for runtime in &state.runtimes {
         for port in runtime.ports.iter().flatten() {
-            if visited.insert(Arc::as_ptr(port)) {
+            if visited.insert(Arc::as_ptr(port)) && (which == Reopen::All || shows_fault(&port.status().state)) {
                 port.retry();
             }
         }
@@ -805,10 +966,13 @@ pub fn validate_endpoints(devices: &[Endpoint], config: &Configuration) -> Resul
     Ok(())
 }
 
-/// Drops runtimes the mixer has acknowledged it no longer uses.
+/// Takes the runtimes the mixer has acknowledged it no longer uses out of
+/// the state. Their streams are stopped by maintenance, not under the lock.
 fn retire(inner: &Inner, state: &mut ConfigState) {
     let active = inner.active_generation.load(Ordering::Acquire);
-    state.runtimes.retain(|runtime| runtime.generation >= active);
+    for runtime in state.runtimes.extract_if(.., |runtime| runtime.generation < active) {
+        discard(inner, runtime);
+    }
 }
 
 fn publish(inner: &Inner, state: &mut ConfigState, mut runtime: Box<Runtime>) {
@@ -873,6 +1037,7 @@ fn prepare(
     let previous = inner.published.load(Ordering::Acquire);
     // SAFETY: the published runtime is owned by `state.runtimes`, held here.
     let previous = unsafe { previous.as_ref() };
+    let direct = direct_endpoints(&config.graph.nodes, devices);
     for i in 0..count {
         let node = &config.graph.nodes[i];
         let kind = runtime.plan.nodes[i].kind;
@@ -886,7 +1051,7 @@ fn prepare(
             }
         }
         runtime.meters.push(meter.unwrap_or_default());
-        let target = kind.is_sink().then(|| resolve_output(node, devices));
+        let target = kind.is_sink().then(|| resolve_output(node, devices, &direct));
         if kind == GraphKind::Eq && runtime.spectra[i].is_none() {
             let revision = inner.spectrum_revision.fetch_add(1, Ordering::Relaxed) + 1;
             runtime.spectra[i] = Some(Arc::new(Spectrum::new(revision)));
@@ -906,7 +1071,14 @@ fn prepare(
             });
             let port = match retained {
                 Some(port) => port,
-                None => Arc::new(Port::new(node, kind, &inner.catalog, target)?),
+                None => match Port::new(node, kind, &inner.catalog, target) {
+                    Ok(port) => Arc::new(port),
+                    Err(error) => {
+                        // The streams opened so far stop outside the lock.
+                        discard(inner, runtime);
+                        return Err(error);
+                    }
+                },
             };
             port.activate();
             runtime.ports[i] = Some(port);
@@ -920,7 +1092,13 @@ fn prepare(
             previous.ports.len() == runtime.ports.len() && runtime.ports.iter().zip(&previous.ports).all(|(a, b)| same_port(a, b))
         });
         if !unchanged {
-            runtime.processor = new_processor(inner, state, &runtime.plan)?;
+            match new_processor(inner, state, &runtime.plan) {
+                Ok(processor) => runtime.processor = processor,
+                Err(error) => {
+                    discard(inner, runtime);
+                    return Err(error);
+                }
+            }
         }
     }
     Ok(runtime)
@@ -928,7 +1106,7 @@ fn prepare(
 
 /// Device return or alias convergence: a runtime-only reconciliation that
 /// keeps saved choices, revision, controls and history intact.
-fn refresh_output_ports(inner: &Inner, state: &mut ConfigState) {
+fn refresh_output_ports(inner: &Inner, state: &mut ConfigState, log: &mut Vec<String>) {
     let current = inner.published.load(Ordering::Acquire);
     // SAFETY: owned by `state.runtimes`, held here.
     let Some(current) = (unsafe { current.as_ref() }) else { return };
@@ -936,12 +1114,13 @@ fn refresh_output_ports(inner: &Inner, state: &mut ConfigState) {
         return;
     }
     let devices = inner.catalog.enumerate();
+    let direct = direct_endpoints(&state.configuration.graph.nodes, &devices);
     let stale = current.plan.nodes.iter().enumerate().any(|(i, plan_node)| {
         if !plan_node.kind.is_sink() {
             return false;
         }
         let node = &state.configuration.graph.nodes[i];
-        let target = resolve_output(node, &devices);
+        let target = resolve_output(node, &devices, &direct);
         !current.ports[i].as_ref().is_some_and(|port| port.matches(node, Some(&target)))
     });
     if stale {
@@ -951,13 +1130,17 @@ fn refresh_output_ports(inner: &Inner, state: &mut ConfigState) {
             .and_then(|plan| prepare(inner, state, &configuration, plan, None, &devices));
         match result {
             Ok(runtime) => publish(inner, state, runtime),
-            Err(error) => inner.log.write(&format!("Output refresh: {error}")),
+            Err(error) => log.push(format!("Output refresh: {error}")),
         }
     }
 }
 
-fn verify_workspace_location(store: &ConfigurationStore) -> Result<(), EngineError> {
-    store.physical_path().map(|_| ()).map_err(|_| message("Cannot verify the physical settings location. Workspace changes are paused."))
+/// Opens the settings file, so the state lock is held only to read its path.
+fn verify_workspace_location(inner: &Inner) -> Result<(), EngineError> {
+    let path = lock(inner).store.path().to_path_buf();
+    vinemix_platform::physical_path(&path)
+        .map(|_| ())
+        .map_err(|_| message("Cannot verify the physical settings location. Workspace changes are paused."))
 }
 
 fn physical_settings_path(store: &ConfigurationStore) -> Option<String> {
@@ -980,6 +1163,7 @@ fn snapshot(inner: &Inner, known: Known<'_>, interest: Interest<'_>) -> Value {
     }
     let state = lock(inner);
     let mut status = EngineStatus { audio_frames: inner.audio_frames.load(Ordering::Relaxed), ..EngineStatus::default() };
+    let window = hold_window(status.audio_frames);
     let mut load = inner.processing_load.read();
     if !inner.started.load(Ordering::Acquire) || inner.stopping.load(Ordering::Acquire) {
         load.available = false;
@@ -994,13 +1178,13 @@ fn snapshot(inner: &Inner, known: Known<'_>, interest: Interest<'_>) -> Value {
         for (i, node) in runtime.plan.nodes.iter().enumerate() {
             let meter = &runtime.meters[i];
             let mut value = NodeStatus { id: node.id.clone(), ..NodeStatus::default() };
-            value.peak_left = exchange(&meter.peak_left, 0.0);
-            value.peak_right = exchange(&meter.peak_right, 0.0);
+            value.peak_left = meter.peak_left.read(window);
+            value.peak_right = meter.peak_right.read(window);
             value.peak = value.peak_left.max(value.peak_right);
-            value.clipped = meter.clipped.swap(false, Ordering::Relaxed);
+            value.clipped = meter.clipped.read(window) > 0.0;
             value.dynamics_frame = meter.dynamics_frame.load(Ordering::Acquire);
-            value.gain_reduction_db = exchange(&meter.gain_reduction_db, 0.0);
-            value.detector_db = exchange(&meter.detector_db, -96.0);
+            value.gain_reduction_db = meter.gain_reduction_db.read(window);
+            value.detector_db = meter.detector_db.read(window);
             let mut audible = !node.bypass && !node.muted;
             if let Some(edge) = node.control_edge {
                 let edge = &runtime.plan.edges[edge];
@@ -1092,28 +1276,28 @@ fn snapshot(inner: &Inner, known: Known<'_>, interest: Interest<'_>) -> Value {
     let physical = inner.physical_settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut builder = ObjectBuilder::new();
     if let Some(configuration) = &configuration {
-        builder = builder.set("configuration", configuration.to_json());
+        builder = builder.set(field::CONFIGURATION, configuration.to_json());
     }
     if let Some((endpoints, applications)) = &lists {
         builder = builder
-            .set("endpoints", serde_json::to_value(endpoints).unwrap_or(Value::Null))
-            .set("applications", serde_json::to_value(applications).unwrap_or(Value::Null));
+            .set(field::ENDPOINTS, serde_json::to_value(endpoints).unwrap_or(Value::Null))
+            .set(field::APPLICATIONS, serde_json::to_value(applications).unwrap_or(Value::Null));
     }
     builder
-        .set("tokens", serde_json::json!({"configuration": configuration_token, "inventory": inventory_token}))
-        .set("enginePid", std::process::id())
-        .set("executablePath", vinemix_platform::current_executable())
-        .set("engineProtocolVersion", 1)
-        .set("engineVersion", vinemix_platform::release::VERSION)
-        .set("displayVersion", vinemix_platform::release::DISPLAY_VERSION)
-        .set("physicalSettingsPath", physical)
-        .set("appCaptureAvailable", process_capture_available())
-        .set("status", serde_json::to_value(&status).unwrap_or(Value::Null))
-        .set("settingsPath", settings_path.clone())
-        .set("logPath", inner.log.path().to_string_lossy().into_owned())
-        .set("warning", warning)
-        .set("settingsState", settings_state)
-        .set("backupPath", format!("{settings_path}.bak"))
+        .set(field::TOKENS, serde_json::json!({part::CONFIGURATION: configuration_token, part::INVENTORY: inventory_token}))
+        .set(field::ENGINE_PID, std::process::id())
+        .set(field::EXECUTABLE_PATH, vinemix_platform::current_executable())
+        .set(field::ENGINE_PROTOCOL_VERSION, vinemix_ipc::VERSION)
+        .set(field::ENGINE_VERSION, vinemix_platform::release::VERSION)
+        .set(field::DISPLAY_VERSION, vinemix_platform::release::DISPLAY_VERSION)
+        .set(field::PHYSICAL_SETTINGS_PATH, physical)
+        .set(field::APP_CAPTURE_AVAILABLE, process_capture_available())
+        .set(field::STATUS, serde_json::to_value(&status).unwrap_or(Value::Null))
+        .set(field::SETTINGS_PATH, settings_path.clone())
+        .set(field::LOG_PATH, inner.log.path().to_string_lossy().into_owned())
+        .set(field::WARNING, warning)
+        .set(field::SETTINGS_STATE, settings_state)
+        .set(field::BACKUP_PATH, format!("{settings_path}.bak"))
         .build()
 }
 
@@ -1138,7 +1322,7 @@ mod output_tests {
 
 /// The mixer thread.
 fn mix_loop(inner: &Inner) {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         CancelWaitableTimer, CreateWaitableTimerExW, CreateWaitableTimerW, SetWaitableTimer, WaitForMultipleObjects,
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
@@ -1171,7 +1355,7 @@ fn mix_loop(inner: &Inner) {
     while !inner.stopping.load(Ordering::Acquire) {
         now = qpc();
         let quantum_start = now;
-        let resumed = now - previous > frequency / 4;
+        let gap = classify_gap(now - previous, frequency);
         previous = now;
         let desired = inner.published.load(Ordering::Acquire);
         if fading.is_null() && !desired.is_null() && desired != active {
@@ -1209,7 +1393,7 @@ fn mix_loop(inner: &Inner) {
             }
             active = desired;
         }
-        if resumed {
+        if gap != Gap::None {
             // A long idle or suspend gap re-primes telemetry, keeping totals.
             // Long work itself keeps accumulating overload evidence even when
             // the audio recovery path rebases its clock.
@@ -1231,8 +1415,8 @@ fn mix_loop(inner: &Inner) {
                 // SAFETY: mixer-only processor.
                 unsafe { runtime.processor.get().reset() };
                 for meter in &runtime.meters {
-                    meter.gain_reduction_db.store(0f32.to_bits(), Ordering::Relaxed);
-                    meter.detector_db.store((-96f32).to_bits(), Ordering::Relaxed);
+                    meter.gain_reduction_db.clear();
+                    meter.detector_db.clear();
                     meter.dynamics_frame.store(0, Ordering::Release);
                 }
                 for (i, port) in runtime.ports.iter().enumerate() {
@@ -1252,12 +1436,15 @@ fn mix_loop(inner: &Inner) {
                 }
             }
             clock.reset(now);
-            inner.resume_requested.store(true, Ordering::Release);
+            if gap == Gap::Resume {
+                inner.resume_requested.store(true, Ordering::Release);
+            }
         }
         let processing_transition = !fading.is_null();
         let mut captured = 0usize;
         let mut rendered = 0usize;
         let frame_end = inner.audio_frames.load(Ordering::Relaxed) + QUANTUM_FRAMES as u64;
+        let window = hold_window(frame_end);
         for runtime_pointer in [active, fading] {
             // SAFETY: live runtime, see above.
             let Some(runtime) = (unsafe { runtime_pointer.as_ref() }) else { continue };
@@ -1304,16 +1491,16 @@ fn mix_loop(inner: &Inner) {
                 for (i, node) in runtime.plan.nodes.iter().enumerate() {
                     let meter = processor.meter(i);
                     let target = &runtime.meters[i];
-                    raise_peak(&target.peak_left, meter.peak_left);
-                    raise_peak(&target.peak_right, meter.peak_right);
+                    target.peak_left.raise(window, meter.peak_left);
+                    target.peak_right.raise(window, meter.peak_right);
                     if meter.clipped {
-                        target.clipped.store(true, Ordering::Relaxed);
+                        target.clipped.raise(window, 1.0);
                     }
                     if node.kind.has_dynamics_meter() {
-                        // Hold brief consonant peaks between UI polls, then
-                        // consume them once; never a historical maximum.
-                        raise_peak(&target.gain_reduction_db, meter.gain_reduction_db);
-                        raise_peak(&target.detector_db, meter.detector_db);
+                        // Hold brief consonant peaks between UI polls; they
+                        // age out, so this is never a historical maximum.
+                        target.gain_reduction_db.raise(window, meter.gain_reduction_db);
+                        target.detector_db.raise(window, meter.detector_db);
                         target.dynamics_frame.store(frame_end, Ordering::Release);
                     }
                     if let Some(spectrum) = &runtime.spectra[i] {
@@ -1403,7 +1590,7 @@ fn mix_loop(inner: &Inner) {
                 if let (true, Some(active)) = (clipped, unsafe { active.as_ref() }) {
                     for (n, other) in active.ports.iter().enumerate() {
                         if other.as_ref().is_some_and(|o| Arc::as_ptr(o) == pointer) {
-                            active.meters[n].clipped.store(true, Ordering::Relaxed);
+                            active.meters[n].clipped.raise(window, 1.0);
                         }
                     }
                 }
@@ -1422,7 +1609,7 @@ fn mix_loop(inner: &Inner) {
         if !active.is_null() && fading.is_null() {
             // SAFETY: live runtime.
             let generation = unsafe { (*active).generation };
-            inner.active_generation.store(generation, Ordering::Release);
+            acknowledge(&inner.active_generation, &inner.retire_wake, generation);
         }
         inner.audio_frames.fetch_add(QUANTUM_FRAMES as u64, Ordering::Relaxed);
         now = qpc();
@@ -1453,7 +1640,8 @@ fn mix_loop(inner: &Inner) {
             break;
         }
         // SAFETY: valid handles.
-        if unsafe { WaitForMultipleObjects(&waits, false, INFINITE) } != windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+        let wait = unsafe { WaitForMultipleObjects(&waits, false, INFINITE) };
+        if !continue_after_wait(inner, wait) {
             break;
         }
     }
@@ -1461,6 +1649,80 @@ fn mix_loop(inner: &Inner) {
     unsafe {
         let _ = CancelWaitableTimer(timer);
         let _ = CloseHandle(timer);
+    }
+}
+
+/// What the time since the previous quantum (normally 5 ms) says happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gap {
+    None,
+    /// The mixer was held up: what is queued and remembered is stale and is
+    /// primed again, but the streams themselves kept running.
+    Hitch,
+    /// Long enough to be the machine sleeping: streams that did not come
+    /// back are also reopened.
+    Resume,
+}
+
+/// A debugger pause or a scheduling hitch is over in well under this; a
+/// sleep and wake is not.
+const RESUME_GAP_SECONDS: i64 = 2;
+
+fn classify_gap(ticks: i64, frequency: i64) -> Gap {
+    if ticks > frequency * RESUME_GAP_SECONDS {
+        Gap::Resume
+    } else if ticks > frequency / 4 {
+        Gap::Hitch
+    } else {
+        Gap::None
+    }
+}
+
+/// Whether the mixer runs another quantum after its wait returned `wait`.
+/// The timer is the next quantum and the stop event a clean exit. Anything
+/// else leaves no mixer, so the engine stops instead of running silent.
+fn continue_after_wait(inner: &Inner, wait: windows::Win32::Foundation::WAIT_EVENT) -> bool {
+    use windows::Win32::Foundation::{WAIT_EVENT, WAIT_OBJECT_0};
+    if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+        return true;
+    }
+    if wait != WAIT_OBJECT_0 {
+        inner.log.write(&format!("The mixer's wait failed (0x{:x}); the audio engine is stopping.", wait.0));
+        request_stop(inner);
+    }
+    false
+}
+
+/// The mixer now runs `generation` alone. Moving to a newer runtime wakes
+/// maintenance: a stream of the runtime left behind may hold a device that
+/// its replacement is waiting to open in another mode (shared or Direct).
+fn acknowledge(active_generation: &AtomicU64, retire_wake: &vinemix_wasapi::win::Event, generation: u64) {
+    if active_generation.swap(generation, Ordering::AcqRel) != generation {
+        retire_wake.set();
+    }
+}
+
+/// Waits for the next maintenance pass: `period`, or sooner when woken.
+/// Returns false when the engine is stopping. A retire wake in between does
+/// not start a pass; it only runs `retire`, so a superseded stream lets go
+/// of its device within milliseconds instead of up to a whole period.
+fn maintenance_wait(
+    stop: &vinemix_wasapi::win::Event,
+    wake: &vinemix_wasapi::win::Event,
+    retire_wake: &vinemix_wasapi::win::Event,
+    period: std::time::Duration,
+    mut retire: impl FnMut(),
+) -> bool {
+    use vinemix_wasapi::win::{wait_any, Wait};
+    let waits = [stop.handle(), wake.handle(), retire_wake.handle()];
+    let deadline = std::time::Instant::now() + period;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match wait_any(&waits, remaining.as_millis() as u32) {
+            Wait::Signalled(0) => return false,
+            Wait::Signalled(2) => retire(),
+            _ => return true,
+        }
     }
 }
 
@@ -1529,7 +1791,7 @@ fn maintenance_loop(inner: &Inner) {
     let mut last_identities: HashMap<String, String> = HashMap::new();
     while !inner.stopping.load(Ordering::Acquire) {
         if inner.resume_requested.swap(false, Ordering::AcqRel) {
-            retry(inner);
+            reopen(inner, Reopen::Faulted);
         }
         let devices = inner.catalog.enumerate();
         // The application list only feeds the desktop's pickers and notices
@@ -1557,7 +1819,17 @@ fn maintenance_loop(inner: &Inner) {
             let resolved = vinemix_platform::physical_path(&physical).ok().map(|p| p.to_string_lossy().into_owned());
             *inner.physical_settings.lock().unwrap_or_else(|e| e.into_inner()) = resolved;
         }
+        // Written once the state lock is released.
+        let mut log: Vec<String> = Vec::new();
         {
+            // A configure that is writing the settings file holds `commit`
+            // without the state lock; its runtime is published when the
+            // write ends, so the outputs are reconciled on the next pass.
+            let committing = match inner.commit.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
             let mut state = lock(inner);
             retire(inner, &mut state);
             {
@@ -1569,12 +1841,14 @@ fn maintenance_loop(inner: &Inner) {
                         continue;
                     };
                     if last_identities.get(&node.id) != Some(&summary) {
-                        inner.log.write(&format!("Device identity {}: {summary}", node.id));
+                        log.push(format!("Device identity {}: {summary}", node.id));
                         last_identities.insert(node.id.clone(), summary);
                     }
                 }
             }
-            refresh_output_ports(inner, &mut state);
+            if committing.is_some() {
+                refresh_output_ports(inner, &mut state, &mut log);
+            }
             let published = inner.published.load(Ordering::Acquire);
             // SAFETY: owned by `state.runtimes`, held here.
             if let Some(runtime) = unsafe { published.as_ref() } {
@@ -1585,14 +1859,22 @@ fn maintenance_loop(inner: &Inner) {
                     let summary = format!("{}: {}", state.state, state.message);
                     let id = &runtime.plan.nodes[i].id;
                     if last_states.get(id) != Some(&summary) {
-                        inner.log.write(&format!("Node {id} {summary}"));
+                        log.push(format!("Node {id} {summary}"));
                         last_states.insert(id.clone(), summary);
                     }
                 }
             }
         }
-        let waits = [inner.stop_event.handle(), inner.maintenance_wake.handle()];
-        if vinemix_wasapi::win::wait_any(&waits, 1000) == vinemix_wasapi::win::Wait::Signalled(0) {
+        dispose(inner);
+        for line in &log {
+            inner.log.write(line);
+        }
+        let period = std::time::Duration::from_secs(1);
+        let retire_now = || {
+            retire(inner, &mut lock(inner));
+            dispose(inner);
+        };
+        if !maintenance_wait(&inner.stop_event, &inner.maintenance_wake, &inner.retire_wake, period, retire_now) {
             break;
         }
     }
@@ -1602,8 +1884,86 @@ fn maintenance_loop(inner: &Inner) {
 mod identity_log_tests {
     use super::*;
 
+    /// AUD-02: the runtime the mixer has just left is retired when the mixer
+    /// says so, not at the next one-second maintenance pass, so a stream
+    /// that is changing mode gets its device back promptly.
+    #[test]
+    fn a_superseded_runtime_is_retired_as_soon_as_the_mixer_leaves_it() {
+        use std::time::{Duration, Instant};
+        use vinemix_wasapi::win::Event;
+        let (stop, wake, retire_wake) = (Event::new(true).unwrap(), Event::new(false).unwrap(), Event::new(false).unwrap());
+        let active = AtomicU64::new(1);
+        // Staying on the same runtime wakes nobody.
+        acknowledge(&active, &retire_wake, 1);
+        assert!(!retire_wake.wait(0));
+        let period = Duration::from_secs(30);
+        let started = Instant::now();
+        let mut retired = Vec::new();
+        let finished = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                acknowledge(&active, &retire_wake, 2);
+            });
+            maintenance_wait(&stop, &wake, &retire_wake, period, || {
+                retired.push((active.load(Ordering::Acquire), started.elapsed()));
+                // End the wait; a real pass would follow up to a period later.
+                wake.set();
+            })
+        });
+        assert!(finished, "woken for a pass, not stopped");
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].0, 2, "retired once the mixer had moved on");
+        assert!(retired[0].1 < Duration::from_secs(5), "{:?}", retired[0].1);
+        // Stopping ends the wait and the loop.
+        stop.set();
+        assert!(!maintenance_wait(&stop, &wake, &retire_wake, period, || panic!("nothing to retire")));
+    }
+
     fn endpoint(id: &str, stable: &str, state: &str) -> Endpoint {
         Endpoint { id: id.into(), stable_id: stable.into(), name: "Example Headset".into(), direction: "render".into(), state: state.into(), ..Endpoint::default() }
+    }
+
+    /// ISSUE-063: Direct on one Listening output selects exclusive playback
+    /// for every output node on that device, and for nothing else.
+    #[test]
+    fn direct_output_selects_exclusive_playback_for_the_whole_device() {
+        let devices = [endpoint("{phones}", "stable-phones", "Active"), endpoint("{speakers}", "stable-speakers", "Active")];
+        let output = |id: &str, endpoint_id: &str, stable: &str| {
+            let mut node = GraphNode::new(id, "output", "", 0.0, 0.0);
+            node.device = DeviceBinding { id: endpoint_id.into(), stable_id: stable.into(), name: "Example".into(), channel: -1 };
+            node
+        };
+        let mut nodes =
+            vec![output("a", "{phones}", "stable-phones"), output("b", "{phones}", "stable-phones"), output("c", "{speakers}", "stable-speakers")];
+        let transports = |nodes: &[GraphNode]| -> Vec<String> {
+            let direct = direct_endpoints(nodes, &devices);
+            nodes.iter().map(|n| resolve_output(n, &devices, &direct).transport).collect()
+        };
+        assert_eq!(transports(&nodes), ["listening", "listening", "listening"], "shared playback unless asked");
+        nodes[1].direct = true;
+        assert_eq!(direct_endpoints(&nodes, &devices), ["{phones}"]);
+        assert_eq!(transports(&nodes), [LISTENING_DIRECT, LISTENING_DIRECT, "listening"]);
+        // The stream for that device is a different one, so it reopens.
+        let shared = resolve_output(&nodes[0], &devices, &[]);
+        let direct = resolve_output(&nodes[0], &devices, &["{phones}".to_owned()]);
+        assert_eq!(shared.endpoint_id, direct.endpoint_id);
+        assert_ne!(shared, direct);
+        // A device that is away keeps the request for when it returns.
+        let mut away = output("d", "{gone}", "stable-gone");
+        away.direct = true;
+        nodes.push(away);
+        assert_eq!(direct_endpoints(&nodes, &devices), ["{phones}"]);
+        let target = resolve_output(&nodes[3], &devices, &direct_endpoints(&nodes, &devices));
+        assert!(target.endpoint_id.is_empty());
+        assert_eq!(target.transport, LISTENING_DIRECT);
+        // A Virtual output is exclusive already and ignores the setting.
+        let mut vac = endpoint("{line}", "stable-line", "Active");
+        vac.transport = "vacLite".into();
+        let mut send = GraphNode::new("v", "virtualOutput", "", 0.0, 0.0);
+        send.device = DeviceBinding { id: "{line}".into(), stable_id: "stable-line".into(), name: "Example".into(), channel: -1 };
+        send.direct = true;
+        assert!(direct_endpoints(std::slice::from_ref(&send), std::slice::from_ref(&vac)).is_empty());
+        assert_eq!(resolve_output(&send, std::slice::from_ref(&vac), &["{line}".to_owned()]).transport, "vacLite");
     }
 
     /// The identity record distinguishes the cases RUST-REV-041 needs told
@@ -1628,5 +1988,169 @@ mod identity_log_tests {
         assert_eq!(identity_token("{raw-endpoint-id-A}"), identity_token("{raw-endpoint-id-A}"));
         assert_ne!(identity_token("{raw-endpoint-id-A}"), identity_token("{raw-endpoint-id-B}"));
         assert_eq!(identity_token(""), "none");
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    fn test_engine(name: &str) -> (Engine, PathBuf) {
+        let directory = std::env::temp_dir().join(format!("vinemix-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        (Engine::new(Some(directory.join("settings.json"))).unwrap(), directory)
+    }
+
+    fn current(engine: &Engine) -> (Configuration, u64) {
+        let configuration = lock(&engine.inner).configuration.clone();
+        let revision = configuration.revision;
+        (configuration, revision)
+    }
+
+    /// AUD-03: a stream whose driver hangs while it is being stopped holds
+    /// up the maintenance thread only. Edits and snapshots carry on, so the
+    /// desktop never mistakes the engine for stalled and ends it.
+    #[test]
+    fn a_control_request_completes_while_a_stream_teardown_is_blocked() {
+        struct Hangs(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl Drop for Hangs {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+            }
+        }
+        let (engine, directory) = test_engine("teardown");
+        let (entered, has_entered) = channel();
+        let (release, released) = channel();
+        discard(&engine.inner, Box::new(Hangs(entered, released)));
+        let outcome = std::thread::scope(|scope| {
+            // What maintenance does with a retired runtime.
+            scope.spawn(|| dispose(&engine.inner));
+            has_entered.recv_timeout(Duration::from_secs(10)).expect("the teardown began");
+            let (done, finished) = channel();
+            let engine = &engine;
+            scope.spawn(move || {
+                let (configuration, revision) = current(engine);
+                let configured = engine.configure(configuration, revision, true);
+                let seen = engine.snapshot()["configuration"]["revision"].as_u64();
+                let _ = done.send((configured, seen, revision));
+            });
+            let outcome = finished.recv_timeout(Duration::from_secs(10));
+            // Released either way, so a regression fails instead of hanging.
+            release.send(()).unwrap();
+            outcome
+        });
+        let (configured, seen, revision) = outcome.expect("control requests do not wait for a stream that is stopping");
+        assert_eq!(configured, Ok(()));
+        assert_eq!(seen, Some(revision + 1));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// AUD-03: the durable settings write happens between two short holds
+    /// of the state lock, not inside one.
+    #[test]
+    fn the_settings_file_is_written_with_the_state_lock_released() {
+        let (engine, directory) = test_engine("write");
+        let (configuration, revision) = current(&engine);
+        let mut lock_was_free = false;
+        let written = engine.configure_with(configuration.clone(), revision, true, |pending| {
+            lock_was_free = engine.inner.state.try_lock().is_ok();
+            // Nothing is committed until the file is.
+            assert_eq!(engine.revision(), revision);
+            pending.write()
+        });
+        assert_eq!(written, Ok(()));
+        assert!(lock_was_free, "snapshots and maintenance would have waited for the disk");
+        assert_eq!(engine.revision(), revision + 1);
+        let saved: Value = serde_json::from_slice(&std::fs::read(directory.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(saved["revision"], revision + 1);
+        // A failed write changes nothing and can be retried.
+        let failed = engine.configure_with(configuration, revision + 1, true, |_| Err(StoreError { message: "disk".into(), write: true }));
+        assert_eq!(failed, Err(EngineError::SettingsWrite("disk".into())));
+        assert_eq!(engine.revision(), revision + 1);
+        let (configuration, revision) = current(&engine);
+        assert_eq!(engine.configure(configuration, revision, true), Ok(()));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// AUD-05: a single 300 ms hold-up primes the mixer again but is not a
+    /// wake from sleep, and after a real one only a stream that did not come
+    /// back is reopened.
+    #[test]
+    fn a_single_300_ms_gap_does_not_reopen_healthy_streams() {
+        let frequency = 10_000_000;
+        let milliseconds = |value: i64| value * frequency / 1000;
+        assert_eq!(classify_gap(milliseconds(5), frequency), Gap::None);
+        assert_eq!(classify_gap(milliseconds(250), frequency), Gap::None);
+        assert_eq!(classify_gap(milliseconds(300), frequency), Gap::Hitch);
+        assert_eq!(classify_gap(milliseconds(2000), frequency), Gap::Hitch);
+        assert_eq!(classify_gap(milliseconds(2001), frequency), Gap::Resume);
+        assert_eq!(classify_gap(milliseconds(8 * 3600 * 1000), frequency), Gap::Resume);
+        for healthy in ["Running", "Priming", "Opening", "Resolving", "Unassigned", "Unsupported"] {
+            assert!(!shows_fault(healthy), "{healthy}");
+        }
+        assert!(shows_fault("Error") && shows_fault("Waiting"));
+    }
+
+    /// AUD-11: only the stop event ends the mixer quietly. Any other wait
+    /// result stops the engine, which the desktop then restarts, instead of
+    /// leaving a process that looks alive and plays nothing.
+    #[test]
+    fn an_unexpected_mixer_wait_stops_the_engine() {
+        use windows::Win32::Foundation::{WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0};
+        let (engine, directory) = test_engine("wait");
+        assert!(continue_after_wait(&engine.inner, WAIT_EVENT(WAIT_OBJECT_0.0 + 1)), "the timer: next quantum");
+        assert!(!continue_after_wait(&engine.inner, WAIT_OBJECT_0), "the stop event: a clean exit");
+        assert!(!engine.stopping(), "nothing new to stop");
+        assert!(!continue_after_wait(&engine.inner, WAIT_FAILED));
+        assert!(engine.stopping());
+        let log = std::fs::read_to_string(directory.join("engine.log")).unwrap();
+        assert!(log.contains("The mixer's wait failed"), "{log}");
+        drop(engine);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// AUD-20: a peak is held for a short time, not handed to whoever asks
+    /// first, so a second client sees the same meters as the first.
+    #[test]
+    fn reading_a_meter_does_not_take_its_peak_from_another_reader() {
+        let held = Held::new(-96.0);
+        assert_eq!(held.read(0), -96.0);
+        held.raise(5, -12.0);
+        held.raise(5, -30.0);
+        assert_eq!((held.read(5), held.read(5)), (-12.0, -12.0));
+        assert_eq!(held.read(4), -12.0, "the mixer may be a window ahead of a reader");
+        held.raise(6, -40.0);
+        assert_eq!(held.read(6), -12.0, "held through the following window");
+        held.raise(7, -40.0);
+        assert_eq!(held.read(7), -40.0, "then it has aged out");
+        assert_eq!(held.read(9), -96.0, "and so has everything once the mixer stops writing");
+        held.raise(9, -3.0);
+        held.clear();
+        assert_eq!(held.read(9), -96.0);
+
+        let (engine, directory) = test_engine("meter");
+        let (configuration, revision) = current(&engine);
+        engine.configure(configuration, revision, false).unwrap();
+        {
+            let state = lock(&engine.inner);
+            let meter = &state.runtimes.last().expect("a published runtime").meters[0];
+            let window = hold_window(engine.inner.audio_frames.load(Ordering::Relaxed));
+            meter.peak_left.raise(window, 0.5);
+            meter.clipped.raise(window, 1.0);
+        }
+        for reader in ["first", "second"] {
+            let node = engine.snapshot()["status"]["nodes"][0].clone();
+            assert_eq!(node["peakLeft"], 0.5, "{reader}");
+            assert_eq!(node["peak"], 0.5, "{reader}");
+            assert_eq!(node["clipped"], true, "{reader}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

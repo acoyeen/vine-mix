@@ -3,7 +3,7 @@
   "suites": {
     "vinemix-denoise/lib/vinemix_denoise": { "minimumPassed": 9 },
     "vinemix-dsp/lib/vinemix_dsp": {
-      "minimumPassed": 31,
+      "minimumPassed": 33,
       "ignored": [
         "effects::denoise::tests::denoise_engine_cost",
         "effects::dynamics::tests::expander_cost",
@@ -17,16 +17,16 @@
     "vinemix-dsp/test/realtime_alloc": { "minimumPassed": 3, "ignored": ["parameter_edit_cost"] },
     "vinemix-dsp/test/retarget_parity": { "minimumPassed": 3 },
     "vinemix-dsp/test/voice_color": { "minimumPassed": 17, "ignored": ["voice_color_cost", "voice_color_render"] },
-    "vinemix-engine/bin/vinemix-engine": { "minimumPassed": 0 },
-    "vinemix-engine/lib/vinemix_engine": { "minimumPassed": 14 },
+    "vinemix-engine/bin/vinemix-engine": { "minimumPassed": 1 },
+    "vinemix-engine/lib/vinemix_engine": { "minimumPassed": 23 },
     "vinemix-engine/test/control_pipe": { "minimumPassed": 6 },
     "vinemix-engine/test/display_interest": { "minimumPassed": 2 },
     "vinemix-engine/test/edit_cost": { "minimumPassed": 1 },
-    "vinemix-engine/test/engine_lifecycle": { "minimumPassed": 3 },
+    "vinemix-engine/test/engine_lifecycle": { "minimumPassed": 5 },
     "vinemix-engine/test/snapshot_gating": { "minimumPassed": 2, "ignored": ["inventory_churn", "polling_cost"] },
     "vinemix-ipc/lib/vinemix_ipc": { "minimumPassed": 0 },
     "vinemix-model/lib/vinemix_model": {
-      "minimumPassed": 39,
+      "minimumPassed": 41,
       "ignored": ["distortion::tests::makeup_table", "voice::tests::contour_table"]
     },
     "vinemix-oracle/lib/vinemix_oracle": { "minimumPassed": 0 },
@@ -34,13 +34,13 @@
     "vinemix-oracle/test/denoise_parity": { "passed": 3, "ignored": ["denoise_benchmark"] },
     "vinemix-oracle/test/graph_parity": { "passed": 6, "ignored": ["processing_benchmark"] },
     "vinemix-oracle/test/resampler_parity": { "passed": 3 },
-    "vinemix-platform/lib/vinemix_platform": { "minimumPassed": 1 },
+    "vinemix-platform/lib/vinemix_platform": { "minimumPassed": 3 },
     "vinemix-resample/lib/vinemix_resample": { "minimumPassed": 4 },
     "vinemix-rt/lib/vinemix_rt": { "minimumPassed": 28 },
-    "vinemix-setup-helper/bin/vinemix-setup-helper": { "minimumPassed": 1 },
-    "vinemix-ui/bin/vinemix": { "minimumPassed": 0 },
+    "vinemix-setup-helper/bin/vinemix-setup-helper": { "minimumPassed": 10 },
+    "vinemix-ui/bin/vinemix": { "minimumPassed": 4 },
     "vinemix-ui/lib/vinemix_ui": {
-      "minimumPassed": 141,
+      "minimumPassed": 186,
       "ignored": [
         "platform::clipboard::copy_round_trips_in_a_private_window_station",
         "protocol::cache_tests::snapshot_poll_cost",
@@ -50,10 +50,11 @@
       ]
     },
     "vinemix-ui/test/engine_reconnect": { "minimumPassed": 1 },
+    "vinemix-ui/test/protocol_round_trip": { "minimumPassed": 1 },
     "vinemix-ui/test/source_identity": { "minimumPassed": 8 },
-    "vinemix-update/lib/vinemix_update": { "minimumPassed": 13 },
+    "vinemix-update/lib/vinemix_update": { "minimumPassed": 14 },
     "vinemix-wasapi/lib/vinemix_wasapi": {
-      "minimumPassed": 14,
+      "minimumPassed": 28,
       "ignored": ["catalog::tests::live_inventory_reads_stable_ids", "process::tests::application_enumeration_cost"]
     }
   }

@@ -30,6 +30,7 @@ pub type Result<T> = std::result::Result<T, String>;
 /// `FileSystemRights.Write`: WriteData | AppendData | WriteExtendedAttributes | WriteAttributes.
 const WRITE_RIGHTS: u32 = 0x0002 | 0x0004 | 0x0010 | 0x0100;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const INHERIT_ONLY_ACE: u8 = 0x08;
 
 fn wide_path(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -56,10 +57,14 @@ pub fn is_inside(path: &Path, directory: &Path) -> bool {
     normalized(path).starts_with(&(normalized(directory) + "\\"))
 }
 
+/// Whether `text` is a 64-digit hexadecimal digest, in either case.
+pub fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Two 64-digit hexadecimal digests that are equal ignoring case.
 pub fn equal_hash(left: &str, right: &str) -> bool {
-    let valid = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
-    valid(left) && valid(right) && left.eq_ignore_ascii_case(right)
+    is_hash(left) && is_hash(right) && left.eq_ignore_ascii_case(right)
 }
 
 /// Refuses symbolic links, junctions and other reparse points anywhere on the path.
@@ -75,6 +80,24 @@ pub fn no_reparse(path: &Path) -> Result<()> {
         current = path.parent().map(Path::to_path_buf).filter(|parent| parent != &path);
     }
     Ok(())
+}
+
+/// Deletes a folder that lies inside `root`. Refused when the folder or
+/// anything above it is a link. A link inside the folder is removed as a
+/// link: `remove_dir_all` does not follow it.
+pub fn remove_tree(path: &Path, root: &Path) -> Result<()> {
+    if !is_inside(path, root) {
+        return Err("Only folders inside the update storage can be removed.".into());
+    }
+    no_reparse(path)?;
+    std::fs::remove_dir_all(path).map_err(|e| format!("An old update folder could not be removed. {e}"))
+}
+
+/// Sets when a file or folder was last written.
+pub fn set_modified(path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_BACKUP_SEMANTICS: a folder opens only with it.
+    std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(path)?.set_modified(time)
 }
 
 /// Lower-case SHA-256 of a file.
@@ -253,7 +276,8 @@ pub fn require_private(path: &Path) -> Result<()> {
             if sid_text(sid).as_deref() != Some(user.as_str()) {
                 return Err("The update staging directory grants access to another account.".into());
             }
-            if allowed.Mask & WRITE_RIGHTS != 0 || allowed.Mask & 0x1000_0000 != 0 {
+            // An inherit-only entry applies to children, not to this object.
+            if header.AceFlags & INHERIT_ONLY_ACE == 0 && (allowed.Mask & WRITE_RIGHTS != 0 || allowed.Mask & 0x1000_0000 != 0) {
                 writable = true;
             }
         }
@@ -337,15 +361,25 @@ pub fn read_bytes(path: &Path, maximum: u64) -> Result<Vec<u8>> {
 
 /// Atomically replaces `path` with a new owner-only file holding `bytes`.
 pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish(path, |handle| {
+        write_all(handle, bytes)?;
+        flush(handle)
+    })
+}
+
+/// Fills a new owner-only sibling and moves it over `path`. A sibling that
+/// could not be filled or moved is removed, not left beside the file.
+fn publish(path: &Path, fill: impl FnOnce(&OwnedHandle) -> Result<()>) -> Result<()> {
     no_reparse(path)?;
     let temporary = PathBuf::from(format!("{}.{}.tmp", path.display(), crate::platform::random_hex_id()));
-    {
-        let handle = create_private_file(&temporary)?;
-        write_all(&handle, bytes)?;
-        flush(&handle)?;
-    }
+    let handle = create_private_file(&temporary)?;
+    let pending = PendingCopy(temporary);
+    let filled = fill(&handle);
+    // Closed first: the sibling can be neither moved nor removed while open.
+    drop(handle);
+    filled?;
     let target = wide_path(path);
-    let replacement = wide_path(&temporary);
+    let replacement = wide_path(&pending.0);
     let result = if path.exists() {
         // SAFETY: valid paths.
         unsafe { ReplaceFileW(PCWSTR(target.as_ptr()), PCWSTR(replacement.as_ptr()), PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None) }
@@ -353,10 +387,7 @@ pub fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         // SAFETY: valid paths.
         unsafe { MoveFileExW(PCWSTR(replacement.as_ptr()), PCWSTR(target.as_ptr()), MOVEFILE_WRITE_THROUGH) }
     };
-    result.map_err(|e| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("Update metadata could not be saved. {}", e.message())
-    })
+    result.map_err(|e| format!("Update metadata could not be saved. {}", e.message()))
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path, maximum: u64) -> Result<T> {
@@ -441,6 +472,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// N-25: a write that fails part-way leaves no `.tmp` sibling behind.
+    #[test]
+    fn a_failed_metadata_write_leaves_no_temporary_file() {
+        let root = std::env::temp_dir().join(format!("vinemix-update-files-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        create_private_directory(&root).unwrap();
+        let file = root.join("value.json");
+        write_bytes(&file, b"kept").unwrap();
+        let error = publish(&file, |handle| {
+            write_all(handle, b"partial")?;
+            Err("An update file could not be written.".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("could not be written"), "{error}");
+        let names: Vec<String> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["value.json"]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// N-25: full control that only children inherit does not make the
+    /// folder itself writable by its owner.
+    #[test]
+    fn an_inherit_only_entry_does_not_count_as_writable() {
+        let root = std::env::temp_dir().join(format!("vinemix-update-files-inherit-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&root);
+        let sid = vinemix_platform::current_user_sid().unwrap();
+        let sddl = wide(&format!("O:{sid}D:P(A;OICIIO;FA;;;{sid})"));
+        let mut raw = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: valid SDDL string; `PrivateDescriptor` frees the result.
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), SDDL_REVISION_1, &mut raw, None) }.unwrap();
+        let descriptor = PrivateDescriptor(raw);
+        let attributes = descriptor.attributes();
+        let name = wide_path(&root);
+        // SAFETY: valid path and security attributes.
+        unsafe { CreateDirectoryW(PCWSTR(name.as_ptr()), Some(&attributes)) }.unwrap();
+        let error = require_private(&root).unwrap_err();
+        let _ = std::fs::remove_dir(&root);
+        assert!(error.contains("not writable by its owner"), "{error}");
+    }
+
     #[test]
     fn relative_paths_are_bounded() {
         let root = std::env::temp_dir();
@@ -459,5 +531,7 @@ mod tests {
         assert!(equal_hash(&a, &a.to_uppercase()));
         assert!(!equal_hash(&a, "ab"));
         assert!(!equal_hash(&"zz".repeat(32), &"zz".repeat(32)));
+        assert!(is_hash(&a) && is_hash(&a.to_uppercase()));
+        assert!(!is_hash("ab") && !is_hash(&"zz".repeat(32)));
     }
 }

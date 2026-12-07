@@ -26,10 +26,12 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::catalog::{DeviceCatalog, StreamWatch};
-use crate::clock::{failure_message, failure_reason, failure_state, ClockEstimate, E_ACCESSDENIED};
+use crate::clock::{
+    direct_listening_failure_message, failure_message, failure_reason, failure_state, ClockEstimate, AUDCLNT_E_DEVICE_IN_USE, E_ACCESSDENIED,
+};
 use crate::format::SampleFormat;
-use crate::policy::{resolve_endpoint, stream_endpoint_rejection, TopologyGrace};
-use crate::stream::{initialize_exclusive_render, initialize_shared_stream, render_frames_available};
+use crate::policy::{resolve_endpoint, stream_endpoint_rejection, EndpointClaim, TopologyGrace, LISTENING_DIRECT};
+use crate::stream::{initialize_exclusive_render, initialize_shared_stream, render_frames_available, ExclusiveTarget};
 use crate::win::{hresult_from_win32, wait_any, wide, Apartment, Event, Wait, ERROR_TIMEOUT, FOREVER};
 
 /// The worker's end of its frame queue.
@@ -53,6 +55,8 @@ struct Shared {
     microphone: bool,
     required_transport: String,
     exclusive_render: bool,
+    /// A Listening output with Direct on (exclusive, on a physical device).
+    direct_listening: bool,
     catalog: Arc<DeviceCatalog>,
     monitor: Monitor,
     stop_event: Event,
@@ -75,8 +79,9 @@ pub struct AudioWorker {
 }
 
 impl AudioWorker {
-    /// `required_transport`: `""` (any capture), `"listening"`, `"vbCable"`
-    /// or `"vacLite"` (exclusive render).
+    /// `required_transport`: `""` (any capture), `"listening"`,
+    /// `"listeningDirect"` (exclusive render), `"vbCable"` or `"vacLite"`
+    /// (exclusive render).
     pub fn new(
         microphone: bool,
         queue: QueueEnd,
@@ -89,7 +94,8 @@ impl AudioWorker {
             capture,
             microphone,
             required_transport: required_transport.to_owned(),
-            exclusive_render: !capture && required_transport == "vacLite",
+            exclusive_render: !capture && (required_transport == "vacLite" || required_transport == LISTENING_DIRECT),
+            direct_listening: !capture && required_transport == LISTENING_DIRECT,
             catalog,
             monitor,
             stop_event: Event::new(true)?,
@@ -242,6 +248,14 @@ struct Runner {
 /// forgiven too.
 const TOPOLOGY_LEAD_SECONDS: f64 = 2.0;
 
+/// How long a render worker waits for another of this engine's streams to
+/// release its endpoint before trying to open it regardless.
+const HANDOVER_WAIT: Duration = Duration::from_secs(2);
+/// After such a wait, how often and how soon an open that still finds the
+/// device in use is tried again before it counts as a failure.
+const HANDOVER_RETRIES: u32 = 10;
+const HANDOVER_RETRY_MILLISECONDS: u32 = 20;
+
 /// A stream ended: `Ok` means a deliberate reopen (S_FALSE in C++).
 type StreamResult = Result<(), HRESULT>;
 
@@ -323,7 +337,8 @@ impl Runner {
         // SAFETY: valid NUL-terminated id.
         let device: IMMDevice = unsafe { enumerator.GetDevice(PCWSTR(id.as_ptr())) }.map_err(|e| e.code())?;
         let (client, wave, mut period_frames) = if shared.exclusive_render {
-            let (client, wave) = initialize_exclusive_render(&device)?;
+            let target = if shared.direct_listening { ExclusiveTarget::Listening } else { ExclusiveTarget::VirtualCable };
+            let (client, wave) = initialize_exclusive_render(&device, target)?;
             (client, wave, 0)
         } else {
             let stream = initialize_shared_stream(&device, shared.capture, self.prefer_low_latency)?;
@@ -411,7 +426,9 @@ impl Runner {
         let _mmcss = pro_audio("Pro Audio", true);
         let _stop = StopOnDrop(&client);
         shared.lock().path.reconnects += 1;
-        let running_message = if shared.exclusive_render {
+        let running_message = if shared.direct_listening {
+            "Direct output (exclusive WASAPI)"
+        } else if shared.exclusive_render {
             "Direct virtual microphone output (exclusive WASAPI)"
         } else if self.prefer_low_latency {
             ""
@@ -637,7 +654,8 @@ impl Runner {
                         }
                     }
                 }
-                if filled < available {
+                let ran_dry = filled < available;
+                if ran_dry {
                     output[filled..available].fill(Frame::SILENT);
                     if !render_underrun && render_primed {
                         shared.stream_underruns.fetch_add(1, Ordering::Relaxed);
@@ -651,16 +669,10 @@ impl Runner {
                     render_underrun = true;
                     // Re-prime rather than alternate bursts and silence.
                     render_primed = false;
-                    fade_frames = 0;
                 } else {
                     render_underrun = false;
                 }
-                for frame in output.iter_mut().take(filled) {
-                    fade_frames += 1;
-                    let fade = (fade_frames.min(fade_length) as f32) / fade_length as f32;
-                    frame.left *= fade;
-                    frame.right *= fade;
-                }
+                fade_frames = shape_render_gain(&mut output[..filled], fade_frames, fade_length, ran_dry);
                 // SAFETY: obtaining the device buffer for `available` frames.
                 let data = match unsafe { render.GetBuffer(available as u32) } {
                     Ok(data) => data,
@@ -701,6 +713,7 @@ impl Runner {
         let shared = self.shared.clone();
         let delays = [250u32, 1000, 2000, 5000];
         let mut backoff = 0usize;
+        let mut handover_retries = 0u32;
         let events = [shared.stop_event.handle(), shared.control_event.handle()];
         while !shared.stopped.load(Ordering::Relaxed) {
             let (selection, serial) = {
@@ -738,10 +751,32 @@ impl Runner {
                         {
                             shared.state(serial, "Error", rejection, Some(endpoint), "");
                         } else {
-                            let opening =
-                                if shared.exclusive_render { "Opening direct virtual microphone output" } else { "Opening shared-mode audio" };
+                            let opening = if shared.direct_listening {
+                                "Opening direct output"
+                            } else if shared.exclusive_render {
+                                "Opening direct virtual microphone output"
+                            } else {
+                                "Opening shared-mode audio"
+                            };
                             shared.state(serial, "Opening", opening, Some(endpoint), "");
+                            // An output switching between shared and Direct
+                            // gets a new worker while the old one still has
+                            // the device: wait for it instead of failing.
+                            let claim = if shared.capture {
+                                None
+                            } else {
+                                let cancelled =
+                                    || shared.stopped.load(Ordering::Relaxed) || shared.configuration_serial.load(Ordering::Acquire) != serial;
+                                match shared.catalog.claims().acquire(&endpoint.id, shared.exclusive_render, HANDOVER_WAIT, &cancelled) {
+                                    Some(claim) => Some(claim),
+                                    None => continue,
+                                }
+                            };
+                            if claim.as_ref().is_some_and(EndpointClaim::waited) {
+                                handover_retries = HANDOVER_RETRIES;
+                            }
                             let result = self.open_and_run(endpoint, &selection, serial);
+                            drop(claim);
                             shared.ready.store(false, Ordering::Release);
                             self.clear_queue();
                             if shared.stopped.load(Ordering::Relaxed) {
@@ -750,10 +785,25 @@ impl Runner {
                             match result {
                                 Ok(()) => {
                                     backoff = 0;
+                                    handover_retries = 0;
+                                    continue;
+                                }
+                                Err(code) if code.0 == AUDCLNT_E_DEVICE_IN_USE && handover_retries > 0 => {
+                                    // The old stream has gone, but Windows can
+                                    // report the device in use for a moment
+                                    // longer. Not an error to show or back off.
+                                    handover_retries -= 1;
+                                    if wait_any(&events, HANDOVER_RETRY_MILLISECONDS) == Wait::Signalled(0) {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 Err(code) => {
-                                    let mut message = failure_message(code.0, shared.exclusive_render);
+                                    handover_retries = 0;
+                                    let mut message = match direct_listening_failure_message(code.0).filter(|_| shared.direct_listening) {
+                                        Some(direct) => direct.to_owned(),
+                                        None => failure_message(code.0, shared.exclusive_render && !shared.direct_listening),
+                                    };
                                     if code.0 == E_ACCESSDENIED && !shared.capture && !shared.exclusive_render {
                                         message = "Output access blocked; check Windows sound device settings".into();
                                     }
@@ -793,10 +843,66 @@ impl Runner {
     }
 }
 
+/// Applies the stream's fade-in to the frames about to be played, from
+/// `position` frames into it. When the stream ran dry after them, their
+/// tail is faded out as well, so the silence that follows does not start
+/// with a step. Returns the fade-in position for the next buffer: zero after
+/// running dry, so the audio that returns fades in.
+fn shape_render_gain(frames: &mut [Frame], mut position: u64, length: u64, ran_dry: bool) -> u64 {
+    for frame in frames.iter_mut() {
+        position = (position + 1).min(length);
+        let gain = position as f32 / length as f32;
+        frame.left *= gain;
+        frame.right *= gain;
+    }
+    if !ran_dry {
+        return position;
+    }
+    let tail = frames.len().min(length as usize);
+    let start = frames.len() - tail;
+    for (index, frame) in frames[start..].iter_mut().enumerate() {
+        let gain = (tail - 1 - index) as f32 / tail as f32;
+        frame.left *= gain;
+        frame.right *= gain;
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vinemix_rt::frame_queue;
+
+    /// N-12: a buffer the queue could only part fill ends in a fade, and
+    /// the next full one fades in.
+    #[test]
+    fn a_partly_filled_buffer_fades_out_and_the_next_one_fades_in() {
+        let length = 48u64;
+        let full = Frame::new(1.0, -1.0);
+        // Steady playback is left alone.
+        let mut steady = [full; 100];
+        assert_eq!(shape_render_gain(&mut steady, length, length, false), length);
+        assert!(steady.iter().all(|frame| *frame == full));
+        // The stream runs dry after 100 frames of steady playback.
+        let mut partial = [full; 100];
+        assert_eq!(shape_render_gain(&mut partial, length, length, true), 0);
+        assert!(partial[..52].iter().all(|frame| *frame == full), "no dip at the start of the buffer");
+        assert!(partial[52..].windows(2).all(|pair| pair[1].left < pair[0].left && pair[1].right > pair[0].right));
+        assert!(partial[52].left < 1.0 && partial[52].left > 0.95);
+        assert_eq!(partial[99], Frame::SILENT);
+        // The audio that returns starts quiet and reaches full level.
+        let mut returning = [full; 100];
+        assert_eq!(shape_render_gain(&mut returning, 0, length, false), length);
+        assert!((returning[0].left - 1.0 / 48.0).abs() < 1e-6);
+        assert!(returning[..48].windows(2).all(|pair| pair[1].left > pair[0].left));
+        assert!(returning[47..].iter().all(|frame| *frame == full));
+        // Fewer frames than a whole fade still end in silence.
+        let mut short = [full; 10];
+        assert_eq!(shape_render_gain(&mut short, length, length, true), 0);
+        assert!((short[0].left - 0.9).abs() < 1e-6);
+        assert_eq!(short[9], Frame::SILENT);
+        assert_eq!(shape_render_gain(&mut [], 7, length, true), 0);
+    }
 
     /// RUST-REV-032: the status sequence of a newly created worker that is
     /// given an assigned device. The endpoint ID is synthetic and matches no

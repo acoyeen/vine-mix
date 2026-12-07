@@ -19,6 +19,15 @@
 #ifndef VbArchiveHash
   #error Verified driver hashes are required.
 #endif
+#ifndef VacArchiveHash
+  #error Verified driver hashes are required.
+#endif
+#ifndef VbSetupHash
+  #error Verified driver installer hashes are required.
+#endif
+#ifndef VacSetupHash
+  #error Verified driver installer hashes are required.
+#endif
 
 [Setup]
 AppId={code:ApplicationId}
@@ -39,7 +48,7 @@ SetupArchitecture=x64
 MinVersion=10.0.22000
 WizardStyle=modern dynamic
 WizardSizePercent=120,140
-SetupIconFile=..\desktop\VineMix.Desktop\Assets\Branding\app.ico
+SetupIconFile=..\crates\vinemix-ui\assets\branding\app.ico
 UninstallDisplayIcon={app}\VineMix.exe
 LicenseFile=TERMS.txt
 OutputDir={#OutputDir}
@@ -134,9 +143,19 @@ begin
   else Result := 'bac29135-ce09-4029-af38-d22d1e177d4f';
 end;
 
+{ Backslashes directly before the closing quote would escape it for the
+  program reading the command line ("C:\Dir\" ends in \"), so each one in a
+  trailing run is doubled. Other backslashes are literal and stay as they are. }
 function Quote(const S: String): String;
+var I: Integer;
 begin
-  Result := '"' + S + '"';
+  Result := S;
+  I := Length(S);
+  while (I > 0) and (S[I] = '\') do begin
+    Result := Result + '\';
+    I := I - 1;
+  end;
+  Result := '"' + Result + '"';
 end;
 
 function BoolIni(const Section, Key: String): Boolean;
@@ -477,7 +496,7 @@ begin
     ((Code = 0) and ((Section = 'VBCable') or not ConfirmedInstalled)));
 end;
 
-procedure InstallDriver(const Section, DisplayName, Archive, ExpectedHash, Subfolder, SetupExe: String);
+procedure InstallDriver(const Section, DisplayName, Archive, ExpectedHash, Subfolder, SetupExe, SetupHash: String);
 var Code: Integer; Launched, WasInstalled, InstalledNow, RestartRequired: Boolean; Directory: String;
 begin
   { The TESTMODE policy fixture records the production dispatch order and exits
@@ -502,6 +521,15 @@ begin
   Directory := ExpandConstant('{tmp}\drivers\') + Subfolder;
   ExtractArchive(ExpandConstant('{tmp}\') + Archive, Directory, '', True, nil);
   WizardForm.StatusLabel.Caption := 'Complete ' + DisplayName + ' setup. If asked to restart, choose restart later and finish VineMix Setup first.';
+  { Setup's temporary folder belongs to this Windows user, so another program
+    of the same user could alter the extracted installer after the archive
+    check above. Its own hash is therefore checked again here, immediately
+    before it is run with administrator rights. This narrows that window but
+    cannot close it, and the installer's companion files are covered only by
+    the archive check: a hostile program already running as this user is
+    outside what a per-user Setup can defend against. }
+  if CompareText(GetSHA256OfFile(Directory + '\' + SetupExe), SetupHash) <> 0 then
+    RaiseException(DisplayName + ' installer failed its integrity check.');
   Launched := ShellExec('runas', Directory + '\' + SetupExe, '', Directory, SW_SHOWNORMAL, ewWaitUntilTerminated, Code);
   Log(Format('%s installer launch=%d, result=%d', [DisplayName, Ord(Launched), Code]));
   RefreshDetection;
@@ -519,8 +547,8 @@ end;
 
 procedure InstallSelectedDrivers;
 begin
-  if VacCheck.Checked then InstallDriver('VAC', 'VAC Lite', 'vac471lite.zip', '{#VacArchiveHash}', 'vac-lite', 'setup64.exe');
-  if VbCheck.Checked then InstallDriver('VBCable', 'VB-CABLE', 'VBCABLE_Driver_Pack45.zip', '{#VbArchiveHash}', 'vb-cable', 'VBCABLE_Setup_x64.exe');
+  if VacCheck.Checked then InstallDriver('VAC', 'VAC Lite', 'vac471lite.zip', '{#VacArchiveHash}', 'vac-lite', 'setup64.exe', '{#VacSetupHash}');
+  if VbCheck.Checked then InstallDriver('VBCable', 'VB-CABLE', 'VBCABLE_Driver_Pack45.zip', '{#VbArchiveHash}', 'vb-cable', 'VBCABLE_Setup_x64.exe', '{#VbSetupHash}');
 end;
 
 procedure RequireDriverPolicy(Passed: Boolean; const Marker: String);
@@ -574,6 +602,9 @@ begin
       DriverRequiresRestart('VAC', True, False, 0) and
       not DriverRequiresRestart('VAC', False, False, 0),
       'DRIVER_POLICY_RESTART: VAC=0 VB=1 explicit=1;');
+    RequireDriverPolicy((Quote('C:\Dir') = '"C:\Dir"') and (Quote('C:\Dir\') = '"C:\Dir\\"') and
+      (Quote('C:\') = '"C:\\"') and (Quote('C:\A B\\') = '"C:\A B\\\\"') and (Quote('') = '""'),
+      'SETUP_ARGUMENT_QUOTING: trailing backslashes doubled;');
   finally
     DriverPolicyFixture := False;
     VbKnown := SavedVbKnown; VacKnown := SavedVacKnown;

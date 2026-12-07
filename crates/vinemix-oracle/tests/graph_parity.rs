@@ -321,6 +321,12 @@ fn live_edits_match_reference() {
         pair.run(40, false);
         pair.edit(|g| g.nodes[8].bypass = true, mode);
         pair.run(40, false);
+        // A bypassed limiter keeps its last reduction and resumes from it,
+        // as in 0.5 (ISSUE-066): the round trip must match as well.
+        pair.edit(|g| g.nodes[16].bypass = true, mode);
+        pair.run(40, false);
+        pair.edit(|g| g.nodes[16].bypass = false, mode);
+        pair.run(40, false);
         pair.edit(|g| g.nodes[16].muted = true, mode);
         pair.run(40, false);
         // Remove and re-add a node: ids keep state only while they survive.

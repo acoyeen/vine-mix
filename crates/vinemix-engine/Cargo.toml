@@ -17,6 +17,7 @@ path = "src/main.rs"
 vinemix-model.workspace = true
 vinemix-rt.workspace = true
 vinemix-dsp.workspace = true
+vinemix-ipc = { path = "../vinemix-ipc" }
 vinemix-platform = { path = "../vinemix-platform" }
 serde_json.workspace = true
 

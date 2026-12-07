@@ -454,7 +454,9 @@ impl GraphProcessor {
                 let detector_coefficient =
                     if trigger_peak > effect.ducking_detector { DETECTOR_ATTACK } else { DETECTOR_RELEASE };
                 effect.ducking_detector = trigger_peak + detector_coefficient * (effect.ducking_detector - trigger_peak);
-                if effect.ducking_detector < 1e-30 {
+                // A non-finite trigger sample would otherwise stay in the
+                // envelope for good: every later comparison with it is false.
+                if effect.ducking_detector < 1e-30 || !effect.ducking_detector.is_finite() {
                     effect.ducking_detector = 0.0;
                 }
                 if node.sidechain_edge.is_none() {
@@ -558,6 +560,11 @@ impl GraphProcessor {
                 right = 0.0;
                 effect.filters = Effects::INITIAL.filters;
                 effect.previous_filters = Effects::INITIAL.previous_filters;
+                // A finite gain is the envelope the listener is hearing and
+                // stays; a non-finite one would silence the node from here on.
+                if !effect.ducking_gain.is_finite() {
+                    effect.ducking_gain = Effects::INITIAL.ducking_gain;
+                }
             }
             if compressor && node.limit && !node.bypass {
                 // Zero-lookahead sample-peak limiter measured AFTER node and
@@ -580,6 +587,8 @@ impl GraphProcessor {
             } else if compressor && wet > 0.0 && (node.limit || limit_mix > 0.0) {
                 // Leaving Limit crossfades its retained attenuation out while
                 // the compressor fades in; bypass releases it on the wet ramp.
+                // The gain itself is held while bypassed and resumes from
+                // there, as in 0.5 (ISSUE-066).
                 let retained =
                     1.0 + (effect.limiter_gain - 1.0) * (if node.limit { wet } else { limit_mix * wet });
                 left *= retained;

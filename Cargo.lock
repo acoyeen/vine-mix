@@ -2769,6 +2769,7 @@ version = "0.6.2"
 dependencies = [
  "serde_json",
  "vinemix-dsp",
+ "vinemix-ipc",
  "vinemix-model",
  "vinemix-platform",
  "vinemix-rt",
@@ -2779,9 +2780,6 @@ dependencies = [
 [[package]]
 name = "vinemix-ipc"
 version = "0.6.2"
-dependencies = [
- "vinemix-model",
-]
 
 [[package]]
 name = "vinemix-model"
@@ -2839,6 +2837,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vinemix-engine",
+ "vinemix-ipc",
  "vinemix-model",
  "vinemix-platform",
  "vinemix-update",

@@ -16,18 +16,32 @@ static CURRENT_ENGINE: AtomicPtr<Engine> = AtomicPtr::new(std::ptr::null_mut());
 static CONSOLE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 unsafe extern "system" fn console_control(kind: u32) -> windows::core::BOOL {
-    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT};
-    if matches!(kind, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT) {
-        let _guard = CONSOLE_LOCK.read();
-        let engine = CURRENT_ENGINE.load(Ordering::Acquire);
-        // SAFETY: the pointer is cleared under the write lock before the
-        // engine is dropped, so a non-null value is live here.
-        if let Some(engine) = unsafe { engine.as_ref() } {
-            engine.request_stop();
-        }
-        return true.into();
+    let _guard = CONSOLE_LOCK.read();
+    let engine = CURRENT_ENGINE.load(Ordering::Acquire);
+    // SAFETY: the pointer is cleared under the write lock before the
+    // engine is dropped, so a non-null value is live here.
+    handle_console_event(unsafe { engine.as_ref() }, kind).into()
+}
+
+/// Stops the engine for a console event; returns whether it was handled.
+///
+/// Windows ends the process as soon as the handler returns from a close,
+/// logoff or shutdown event, before the main thread's own orderly stop can
+/// save anything. An adjustment applied without saving (a control still
+/// being dragged) is therefore written here first.
+fn handle_console_event(engine: Option<&Engine>, kind: u32) -> bool {
+    use windows::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
+    let ending = matches!(kind, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT);
+    if !ending && !matches!(kind, CTRL_C_EVENT | CTRL_BREAK_EVENT) {
+        return false;
     }
-    false.into()
+    if let Some(engine) = engine {
+        if ending {
+            engine.flush_logged();
+        }
+        engine.request_stop();
+    }
+    true
 }
 
 struct ConsoleRegistration;
@@ -109,7 +123,6 @@ fn run() -> Result<ExitCode, String> {
     if list_devices {
         // Enumeration runs on the catalog's COM thread; no stream is opened.
         let catalog = vinemix_wasapi::DeviceCatalog::new().map_err(|e| e.message())?;
-        std::thread::sleep(std::time::Duration::from_millis(750));
         let endpoints = serde_json::to_value(catalog.enumerate()).map_err(|e| e.to_string())?;
         println!("{}", vinemix_model::json::dump_pretty(&endpoints));
         return Ok(ExitCode::SUCCESS);
@@ -136,5 +149,41 @@ fn main() -> ExitCode {
             eprintln!("VineMix: {error}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Console::{CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
+
+    /// AUD-15: a console close, logoff or shutdown leaves no time for the
+    /// main thread to save, so the handler saves before it returns.
+    #[test]
+    fn a_closing_console_saves_the_latest_adjustment_before_returning() {
+        for (name, kind, saves) in
+            [("close", CTRL_CLOSE_EVENT, true), ("logoff", CTRL_LOGOFF_EVENT, true), ("shutdown", CTRL_SHUTDOWN_EVENT, true), ("interrupt", CTRL_C_EVENT, false)]
+        {
+            let directory = std::env::temp_dir().join(format!("vinemix-engine-console-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            let settings = directory.join("settings.json");
+            let engine = Engine::new(Some(settings.clone())).unwrap();
+            let mut configuration = engine.snapshot()["configuration"].clone();
+            configuration["graph"]["nodes"][0]["name"] = json!("Dragged");
+            let configuration = vinemix_model::config::Configuration::from_json(&configuration).unwrap();
+            // Applied without saving, as while a control is being dragged.
+            engine.configure(configuration, engine.revision(), false).unwrap();
+            assert!(!settings.exists());
+            assert!(handle_console_event(Some(&engine), kind), "{name}");
+            assert!(engine.stopping(), "{name}");
+            // An interrupt leaves the process running: the main thread's
+            // orderly stop saves.
+            assert_eq!(settings.exists(), saves, "{name}");
+            drop(engine);
+            let _ = std::fs::remove_dir_all(directory);
+        }
+        assert!(!handle_console_event(None, 99), "an unknown event is left to the next handler");
+        assert!(handle_console_event(None, CTRL_CLOSE_EVENT));
     }
 }

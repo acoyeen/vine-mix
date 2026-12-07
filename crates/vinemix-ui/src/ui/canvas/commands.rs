@@ -220,6 +220,9 @@ impl Canvas {
         self.cancel_active_gesture(mixer);
         let id = id.to_owned();
         mixer.edit(move |w| {
+            // Direct belongs to the device, so it goes off for every output
+            // sharing it; otherwise the reset node would still show it on.
+            graph::bindings::set_device_direct(&mut w.config.graph, &id, false);
             if let Some(node) = w.node_mut(&id) {
                 graph::reset_node_settings(node);
             }
@@ -231,18 +234,20 @@ impl Canvas {
         if !self.require_layout_edit(mixer) {
             return false;
         }
-        match editing::prepare_detach(mixer.graph(), id) {
-            Ok(plan) => {
-                self.cancel_cable();
-                self.set_message(mixer, "Node detached; its audio path stays connected.", false);
-                let _ = mixer.try_edit(move |w| editing::apply_node_plan(&mut w.config.graph, &plan));
-                true
-            }
+        let plan = match editing::prepare_detach(mixer.graph(), id) {
+            Ok(plan) => plan,
             Err(error) => {
                 self.set_message(mixer, &error, true);
-                false
+                return false;
             }
+        };
+        self.cancel_cable();
+        let result = mixer.try_edit(move |w| editing::apply_node_plan(&mut w.config.graph, &plan));
+        match &result {
+            Ok(()) => self.set_message(mixer, "Node detached; its audio path stays connected.", false),
+            Err(error) => self.set_message(mixer, error, true),
         }
+        result.is_ok()
     }
 
     /// Changes a cable from its menu, guarding against a changed cable.

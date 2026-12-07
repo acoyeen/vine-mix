@@ -221,36 +221,35 @@ pub fn file_version(path: &Path) -> Option<String> {
     let mut data = vec![0u8; size as usize];
     // SAFETY: buffer sized as reported.
     unsafe { GetFileVersionInfoW(PCWSTR(name.as_ptr()), Some(0), size, data.as_mut_ptr().cast()) }.ok()?;
-    let query = |sub: &str| -> Option<(*const u8, u32)> {
+    // `units` is how many bytes one counted element of the answer takes.
+    let query = |sub: &str, units: usize| -> Option<&[u8]> {
         let sub = wide(sub);
         let mut pointer: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut length = 0u32;
-        // SAFETY: data holds a version resource; the result points inside it.
-        unsafe { VerQueryValueW(data.as_ptr().cast(), PCWSTR(sub.as_ptr()), &mut pointer, &mut length) }.as_bool().then_some((pointer as *const u8, length))
+        // SAFETY: data holds a version resource and outlives the call.
+        unsafe { VerQueryValueW(data.as_ptr().cast(), PCWSTR(sub.as_ptr()), &mut pointer, &mut length) }.as_bool().then_some(())?;
+        within(&data, pointer.cast::<u8>(), (length as usize).checked_mul(units)?)
     };
-    if let Some((pointer, length)) = query("\\VarFileInfo\\Translation") {
-        if length >= 4 {
-            // SAFETY: at least one (language, code page) pair.
-            let (language, codepage) = unsafe { (std::ptr::read_unaligned(pointer.cast::<u16>()), std::ptr::read_unaligned(pointer.add(2).cast::<u16>())) };
-            if let Some((text, characters)) = query(&format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\FileVersion")) {
-                if characters > 0 {
-                    // SAFETY: `characters` UTF-16 units inside the resource.
-                    let units = unsafe { std::slice::from_raw_parts(text.cast::<u16>(), characters as usize) };
-                    let value = String::from_utf16_lossy(units).trim_end_matches('\0').trim().to_owned();
-                    if !value.is_empty() {
-                        return Some(value);
-                    }
-                }
+    if let Some(translation) = query("\\VarFileInfo\\Translation", 1).and_then(|bytes| bytes.get(..4)) {
+        let (language, codepage) = (u16::from_le_bytes([translation[0], translation[1]]), u16::from_le_bytes([translation[2], translation[3]]));
+        if let Some(text) = query(&format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\FileVersion"), 2) {
+            let value = utf16_string(text).trim().to_owned();
+            if !value.is_empty() {
+                return Some(value);
             }
         }
     }
-    let (pointer, length) = query("\\")?;
-    if (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
-        return None;
-    }
-    // SAFETY: a VS_FIXEDFILEINFO inside the resource.
-    let info = unsafe { std::ptr::read_unaligned(pointer.cast::<VS_FIXEDFILEINFO>()) };
+    let fixed = query("\\", 1)?.get(..std::mem::size_of::<VS_FIXEDFILEINFO>())?;
+    // SAFETY: `fixed` is exactly one VS_FIXEDFILEINFO, plain integers.
+    let info = unsafe { std::ptr::read_unaligned(fixed.as_ptr().cast::<VS_FIXEDFILEINFO>()) };
     Some(format!("{}.{}.{}.{}", info.dwFileVersionMS >> 16, info.dwFileVersionMS & 0xFFFF, info.dwFileVersionLS >> 16, info.dwFileVersionLS & 0xFFFF))
+}
+
+/// The `length` bytes at `pointer` when all of them lie inside `data`. A
+/// damaged version resource can report a value that runs past its buffer.
+fn within(data: &[u8], pointer: *const u8, length: usize) -> Option<&[u8]> {
+    let offset = (pointer as usize).checked_sub(data.as_ptr() as usize)?;
+    data.get(offset..offset.checked_add(length)?)
 }
 
 /// `System.Version` parsing (2–4 numeric components).
@@ -550,4 +549,37 @@ impl Platform for WindowsPlatform {
 
 fn recovery_command(context: &Verified) -> Result<String> {
     Ok(format!("{} --apply-update {}", quote(&context.worker_path().to_string_lossy())?, quote(&context.transaction_path().to_string_lossy())?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N-02: a value a version resource reports is used only when all of it
+    /// lies inside the resource buffer.
+    #[test]
+    fn a_version_value_must_lie_inside_its_resource() {
+        let data = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let start = data.as_ptr();
+        assert_eq!(within(&data, start.wrapping_add(2), 4), Some(&data[2..6]));
+        assert_eq!(within(&data, start.wrapping_add(8), 0), Some(&data[8..]));
+        assert_eq!(within(&data, start.wrapping_add(6), 4), None, "runs past the end");
+        assert_eq!(within(&data, start.wrapping_add(9), 0), None);
+        assert_eq!(within(&data, start.wrapping_sub(1), 2), None, "starts before the buffer");
+        assert_eq!(within(&data, start, usize::MAX), None);
+        // A string value at an odd address needs no alignment.
+        let text = [0u8, b'6', 0, b'.', 0, b'2', 0, 0, 0];
+        assert_eq!(utf16_string(within(&text, text.as_ptr().wrapping_add(1), 8).unwrap()), "6.2");
+    }
+
+    /// A real resource still reads as before: the same four numbers as its
+    /// fixed version block or its version text.
+    #[test]
+    fn a_system_file_reports_a_numeric_version() {
+        let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap();
+        let version = file_version(&system.join("System32").join("kernel32.dll")).unwrap();
+        let leading: String = version.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+        assert!(parse_version(&leading).is_some(), "{version}");
+        assert_eq!(file_version(&system.join("System32").join("vinemix-no-such-file.dll")), None);
+    }
 }

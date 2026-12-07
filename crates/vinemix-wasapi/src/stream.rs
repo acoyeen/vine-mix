@@ -2,7 +2,7 @@
 //! `initializeSharedStream`, `renderFramesAvailable`).
 
 use windows::core::{Interface, HRESULT};
-use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::Audio::{
     AudioCategory_Media, AudioCategory_Other, AudioClientProperties, IAudioClient, IAudioClient2, IAudioClient3, IMMDevice,
     AUDCLNT_E_BUFFER_ERROR, AUDCLNT_E_BUFFER_SIZE_ERROR, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_INVALID_DEVICE_PERIOD,
@@ -98,74 +98,127 @@ fn activate(device: &IMMDevice) -> windows::core::Result<IAudioClient> {
     unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }
 }
 
-/// Opens an event-driven exclusive render stream for a VAC Lite endpoint.
-/// A failed exclusive open never falls back to shared rendering: that would
-/// silently reintroduce screen-share capture of the virtual microphone.
-pub fn initialize_exclusive_render(device: &IMMDevice) -> Result<(IAudioClient, FormatBytes), HRESULT> {
-    let mut client = activate(device).map_err(|e| e.code())?;
-    let mut selected: Option<FormatBytes> = None;
-    let consider = |client: &IAudioClient, candidate: &FormatBytes, selected: &mut Option<FormatBytes>| -> HRESULT {
-        let description = candidate.description();
-        if SampleFormat::new(&description).is_none() || description.cb_size > EXTENSIBLE_EXTRA {
-            return AUDCLNT_E_UNSUPPORTED_FORMAT;
+/// What an exclusive render stream is for; it decides which formats are tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusiveTarget {
+    /// The VAC Lite send behind a Virtual output.
+    VirtualCable,
+    /// A Listening output with Direct on: a physical device, which may take
+    /// only 24-bit samples, packed or in 32-bit containers.
+    Listening,
+}
+
+/// One stereo PCM or float layout to offer a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExclusiveCandidate {
+    pub rate: u32,
+    pub tag: u16,
+    /// Container width in bits.
+    pub bits: u16,
+    pub valid_bits: u16,
+    pub extended: bool,
+}
+
+impl ExclusiveCandidate {
+    pub fn format(&self) -> FormatBytes {
+        FormatBytes::from_description(&WaveDescription {
+            format_tag: if self.extended { WAVE_FORMAT_EXTENSIBLE } else { self.tag },
+            channels: 2,
+            samples_per_sec: self.rate,
+            block_align: 2 * self.bits / 8,
+            bits_per_sample: self.bits,
+            cb_size: if self.extended { EXTENSIBLE_EXTRA } else { 0 },
+            valid_bits_per_sample: self.valid_bits,
+            channel_mask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+            sub_format: Some(u32::from(self.tag)),
+        })
+    }
+}
+
+/// The formats offered, in order of preference. The first a device accepts
+/// is used. 48 kHz comes first because the graph runs at 48 kHz.
+pub fn exclusive_candidates(target: ExclusiveTarget) -> Vec<ExclusiveCandidate> {
+    let mut candidates = Vec::new();
+    for rate in [48_000u32, 44_100, 96_000] {
+        match target {
+            // Unchanged from the virtual microphone's original search.
+            ExclusiveTarget::VirtualCable => {
+                for (tag, bits) in [(WAVE_FORMAT_PCM, 16u16), (WAVE_FORMAT_PCM, 32), (WAVE_FORMAT_IEEE_FLOAT, 32)] {
+                    for extended in [false, true] {
+                        candidates.push(ExclusiveCandidate { rate, tag, bits, valid_bits: bits, extended });
+                    }
+                }
+            }
+            // Widest first, so a device is not held to 16 bits when it
+            // offers more. Widths above 16 bits need the extensible layout.
+            ExclusiveTarget::Listening => {
+                for (bits, valid_bits) in [(32u16, 32u16), (32, 24), (24, 24)] {
+                    candidates.push(ExclusiveCandidate { rate, tag: WAVE_FORMAT_PCM, bits, valid_bits, extended: true });
+                }
+                for extended in [true, false] {
+                    candidates.push(ExclusiveCandidate { rate, tag: WAVE_FORMAT_PCM, bits: 16, valid_bits: 16, extended });
+                }
+                candidates.push(ExclusiveCandidate { rate, tag: WAVE_FORMAT_IEEE_FLOAT, bits: 32, valid_bits: 32, extended: true });
+            }
         }
-        // The converter writes full-width PCM: no padding-bit containers.
-        if description.format_tag == WAVE_FORMAT_EXTENSIBLE && description.valid_bits_per_sample != description.bits_per_sample {
+    }
+    candidates
+}
+
+/// Whether the converter can write `description` for `target`.
+fn exclusive_writable(description: &WaveDescription, target: ExclusiveTarget) -> bool {
+    if SampleFormat::new(description).is_none() || description.cb_size > EXTENSIBLE_EXTRA {
+        return false;
+    }
+    // The virtual microphone keeps to full-width PCM, as before.
+    target == ExclusiveTarget::Listening
+        || description.format_tag != WAVE_FORMAT_EXTENSIBLE
+        || description.valid_bits_per_sample == description.bits_per_sample
+}
+
+/// Asks the device which exclusive format it accepts. Only queries: no
+/// stream is opened and nothing that is playing is interrupted.
+pub fn select_exclusive_format(client: &IAudioClient, target: ExclusiveTarget) -> Result<FormatBytes, HRESULT> {
+    let consider = |candidate: &FormatBytes| -> HRESULT {
+        if !exclusive_writable(&candidate.description(), target) {
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
         }
         // SAFETY: valid format pointer for the duration of the call.
-        let answer = unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, candidate.as_ptr(), None) };
-        if answer == HRESULT(0) {
-            *selected = Some(candidate.clone());
-        }
-        answer
+        unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, candidate.as_ptr(), None) }
     };
     let mut result = HRESULT(0);
-    'search: for rate in [48_000u32, 44_100, 96_000] {
-        for tag in [WAVE_FORMAT_PCM, WAVE_FORMAT_IEEE_FLOAT] {
-            for bits in [16u16, 32] {
-                if tag == WAVE_FORMAT_IEEE_FLOAT && bits != 32 {
-                    continue;
-                }
-                for extended in [false, true] {
-                    let candidate = FormatBytes::from_description(&WaveDescription {
-                        format_tag: if extended { WAVE_FORMAT_EXTENSIBLE } else { tag },
-                        channels: 2,
-                        samples_per_sec: rate,
-                        block_align: 2 * bits / 8,
-                        bits_per_sample: bits,
-                        cb_size: if extended { EXTENSIBLE_EXTRA } else { 0 },
-                        valid_bits_per_sample: bits,
-                        channel_mask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
-                        sub_format: Some(u32::from(tag)),
-                    });
-                    result = consider(&client, &candidate, &mut selected);
-                    if selected.is_some() {
-                        break 'search;
-                    }
-                    if result.is_err() && result != AUDCLNT_E_UNSUPPORTED_FORMAT && result != E_INVALIDARG {
-                        return Err(result);
-                    }
-                }
-            }
+    for candidate in exclusive_candidates(target) {
+        let format = candidate.format();
+        result = consider(&format);
+        if result == HRESULT(0) {
+            return Ok(format);
+        }
+        if result.is_err() && result != AUDCLNT_E_UNSUPPORTED_FORMAT && result != E_INVALIDARG {
+            return Err(result);
         }
     }
-    if selected.is_none() {
-        // SAFETY: COM call; the returned format is freed by FormatBytes::take.
-        match unsafe { client.GetMixFormat() } {
-            Ok(mix) if !mix.is_null() => {
-                // SAFETY: valid CoTaskMem format.
-                let mix = unsafe { FormatBytes::take(mix) };
-                result = consider(&client, &mix, &mut selected);
+    // SAFETY: COM call; the returned format is freed by FormatBytes::take.
+    match unsafe { client.GetMixFormat() } {
+        Ok(mix) if !mix.is_null() => {
+            // SAFETY: valid CoTaskMem format.
+            let mix = unsafe { FormatBytes::take(mix) };
+            result = consider(&mix);
+            if result == HRESULT(0) {
+                return Ok(mix);
             }
-            Ok(_) => {}
-            Err(error) => result = error.code(),
         }
-        if selected.is_none() {
-            return Err(if result.is_err() { result } else { AUDCLNT_E_UNSUPPORTED_FORMAT });
-        }
+        Ok(_) => {}
+        Err(error) => result = error.code(),
     }
-    let selected = selected.expect("checked above");
+    Err(if result.is_err() { result } else { AUDCLNT_E_UNSUPPORTED_FORMAT })
+}
+
+/// Opens an event-driven exclusive render stream. A failed exclusive open
+/// never falls back to shared rendering: that would silently put the output
+/// back into screen-share and recorder captures.
+pub fn initialize_exclusive_render(device: &IMMDevice, target: ExclusiveTarget) -> Result<(IAudioClient, FormatBytes), HRESULT> {
+    let mut client = activate(device).map_err(|e| e.code())?;
+    let selected = select_exclusive_format(&client, target)?;
     let (mut default_period, mut minimum_period) = (0i64, 0i64);
     // SAFETY: valid output pointers.
     unsafe { client.GetDevicePeriod(Some(&mut default_period), Some(&mut minimum_period)) }.map_err(|e| e.code())?;
@@ -313,4 +366,3 @@ pub fn render_frames_available(client: &IAudioClient, exclusive: bool, buffer_fr
     Ok(buffer_frames - padding)
 }
 
-pub const POINTER_ERROR: HRESULT = E_POINTER;

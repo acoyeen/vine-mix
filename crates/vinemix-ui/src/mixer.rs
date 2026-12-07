@@ -80,8 +80,12 @@ struct PendingEdit {
 /// Desired control values that are audible but still owe a disk write.
 #[derive(Clone, Debug, Default)]
 struct Adjustment {
-    fields: std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>,
+    /// Per node, each changed JSON pointer and its value. `None` is a key
+    /// the change removed: some settings are written only while they are on.
+    fields: std::collections::BTreeMap<String, AdjustedFields>,
 }
+
+type AdjustedFields = std::collections::BTreeMap<String, Option<serde_json::Value>>;
 
 impl Adjustment {
     fn for_nodes(before: &Configuration, after: &Configuration, previous: Option<&Self>) -> Option<Self> {
@@ -104,13 +108,19 @@ impl Adjustment {
         Some(adjustment)
     }
 
-    fn record(fields: &mut std::collections::BTreeMap<String, serde_json::Value>, path: &str, old: &serde_json::Value, new: &serde_json::Value) {
+    fn record(fields: &mut AdjustedFields, path: &str, old: &serde_json::Value, new: &serde_json::Value) {
         if old == new {
             return;
         }
         if let (Some(old), Some(new)) = (old.as_object(), new.as_object()) {
             for (key, value) in new {
-                Self::record(fields, &format!("{path}/{key}"), old.get(key).unwrap_or(&serde_json::Value::Null), value);
+                match old.get(key) {
+                    Some(old) => Self::record(fields, &format!("{path}/{key}"), old, value),
+                    None => Self::set(fields, &format!("{path}/{key}"), Some(value.clone())),
+                }
+            }
+            for key in old.keys().filter(|key| !new.contains_key(*key)) {
+                Self::set(fields, &format!("{path}/{key}"), None);
             }
         } else if let (Some(old), Some(new)) = (old.as_array(), new.as_array())
             && old.len() == new.len() && !fields.contains_key(path)
@@ -119,22 +129,38 @@ impl Adjustment {
                 Self::record(fields, &format!("{path}/{index}"), old, new);
             }
         } else {
-            let prefix = format!("{path}/");
-            fields.retain(|key, _| !key.starts_with(&prefix));
-            fields.insert(path.to_owned(), new.clone());
+            Self::set(fields, path, Some(new.clone()));
         }
     }
 
+    fn set(fields: &mut AdjustedFields, path: &str, value: Option<serde_json::Value>) {
+        let prefix = format!("{path}/");
+        fields.retain(|key, _| !key.starts_with(&prefix));
+        fields.insert(path.to_owned(), value);
+    }
+
     fn apply(&self, config: &mut Configuration) -> Result<(), String> {
+        const GONE: &str = "The adjusted control no longer exists.";
         for (id, fields) in &self.fields {
             let node = config.graph.nodes.iter_mut().find(|node| &node.id == id)
                 .ok_or("A node changed before its adjustment could be saved.")?;
             let mut json = vinemix_model::config::node_json(node);
             let mut changed = false;
             for (path, value) in fields {
-                let current = json.pointer_mut(path).ok_or("The adjusted control no longer exists.")?;
-                if current != value {
-                    *current = value.clone();
+                if let Some(current) = json.pointer_mut(path) {
+                    match value {
+                        Some(value) if current == value => continue,
+                        Some(value) => *current = value.clone(),
+                        None => {
+                            let (parent, key) = path.rsplit_once('/').ok_or(GONE)?;
+                            json.pointer_mut(parent).and_then(serde_json::Value::as_object_mut).ok_or(GONE)?.remove(key);
+                        }
+                    }
+                    changed = true;
+                } else if let Some(value) = value {
+                    // A key this base does not write: add it to its object.
+                    let (parent, key) = path.rsplit_once('/').ok_or(GONE)?;
+                    json.pointer_mut(parent).and_then(serde_json::Value::as_object_mut).ok_or(GONE)?.insert(key.to_owned(), value.clone());
                     changed = true;
                 }
             }
@@ -210,6 +236,7 @@ where
 #[serde(rename_all = "camelCase", default)]
 struct UiPreferences {
     automatically_check_for_updates: Option<bool>,
+    automatically_download_updates: Option<bool>,
     reduced_animation: Option<bool>,
     show_action_notifications: Option<bool>,
     right_click_drag_to_pan: bool,
@@ -271,8 +298,7 @@ pub struct MixerState {
     show_action_notifications: bool,
     show_minimap: bool,
     automatically_check_for_updates: bool,
-    registered_startup: Option<bool>,
-    startup_retry: Option<(bool, Duration)>,
+    automatically_download_updates: bool,
     pub connection_status: String,
     pub warning: String,
     edit_error: String,
@@ -283,7 +309,6 @@ pub struct MixerState {
     pub frame_label: String,
     endpoints: Vec<Endpoint>,
     applications: Vec<ApplicationInfo>,
-    applying: bool,
     restarting_engine: bool,
     preparing_quit: bool,
     preparing_update: bool,
@@ -373,8 +398,7 @@ impl MixerState {
             show_minimap: true,
             // Opt-in: automatic checks contact GitHub, so they start off.
             automatically_check_for_updates: false,
-            registered_startup: None,
-            startup_retry: None,
+            automatically_download_updates: false,
             connection_status: "Connecting to the audio engine…".into(),
             warning: String::new(),
             edit_error: String::new(),
@@ -385,7 +409,6 @@ impl MixerState {
             frame_label: "Engine offline".into(),
             endpoints: Vec::new(),
             applications: Vec::new(),
-            applying: false,
             restarting_engine: false,
             preparing_quit: false,
             preparing_update: false,
@@ -424,6 +447,15 @@ impl MixerState {
 
     /// A non-preview state whose preferences live at `path` (tests use a
     /// disposable file; the application uses [`crate::paths::preferences`]).
+    /// A state whose preferences go to `sink` on the background writer.
+    #[cfg(test)]
+    pub(crate) fn with_preferences_sink(sink: crate::preferences::Sink) -> Self {
+        let mut state = Self::new(true);
+        state.preview = false;
+        state.preferences_file = Some(crate::preferences::Writer::new(sink).unwrap());
+        state
+    }
+
     pub fn with_preferences_file(path: std::path::PathBuf) -> Self {
         let mut state = Self::new(true);
         state.preview = false;
@@ -494,7 +526,7 @@ impl MixerState {
         let mut spectrum: Vec<&str> = if self.visible { self.spectrum_viewers.keys().map(String::as_str).collect() } else { Vec::new() };
         spectrum.sort_unstable();
         let applications = self.visible && self.desired.config.graph.nodes.iter().any(|node| node.kind == "appInput");
-        serde_json::json!({"spectrum": spectrum, "applications": applications})
+        serde_json::json!({vinemix_ipc::interest::SPECTRUM: spectrum, vinemix_ipc::interest::APPLICATIONS: applications})
     }
 
     /// Long enough to bridge frames between polls, short enough that a plot
@@ -597,6 +629,7 @@ impl MixerState {
         let preferences: Option<UiPreferences> = serde_json::from_slice(json).map_err(|e| e.to_string())?;
         let preferences = preferences.unwrap_or_default();
         self.automatically_check_for_updates = preferences.automatically_check_for_updates.unwrap_or(false);
+        self.automatically_download_updates = self.automatically_check_for_updates && preferences.automatically_download_updates.unwrap_or(false);
         self.reduced_animation = preferences.reduced_animation.unwrap_or(self.reduced_animation);
         self.show_action_notifications = preferences.show_action_notifications.unwrap_or(true);
         self.right_click_drag_to_pan = preferences.right_click_drag_to_pan;
@@ -612,6 +645,7 @@ impl MixerState {
     pub fn serialize_ui_preferences(&self) -> String {
         let preferences = UiPreferences {
             automatically_check_for_updates: Some(self.automatically_check_for_updates),
+            automatically_download_updates: Some(self.automatically_download_updates),
             reduced_animation: Some(self.reduced_animation),
             show_action_notifications: Some(self.show_action_notifications),
             right_click_drag_to_pan: self.right_click_drag_to_pan,
@@ -694,20 +728,32 @@ impl MixerState {
     }
 
     /// How long quit and other save boundaries wait for storage to answer.
-    const PREFERENCES_FLUSH: Duration = Duration::from_secs(5);
+    pub(crate) const PREFERENCES_FLUSH: Duration = Duration::from_secs(5);
 
+    /// For a caller that owns the state outright. One that reaches it through
+    /// a shared lock uses the two halves, and waits between them unlocked.
     pub fn ensure_ui_preferences_saved(&mut self) -> Result<(), String> {
+        let ticket = self.begin_ui_preferences_flush();
+        let written = ticket.is_none_or(|ticket| ticket.wait(Self::PREFERENCES_FLUSH));
+        self.finish_ui_preferences_flush(written)
+    }
+
+    /// Starts any save still owed and returns what to wait on, if anything.
+    pub(crate) fn begin_ui_preferences_flush(&mut self) -> Option<crate::preferences::Ticket> {
         self.poll_ui_preferences();
         if !self.ui_preferences_need_save {
-            return Ok(());
+            return None;
         }
         // Nothing in flight means the last attempt failed or never started.
         if self.preferences_file.as_ref().is_none_or(crate::preferences::Writer::idle) {
             self.save_ui_preferences();
         }
-        if let Some(writer) = &self.preferences_file
-            && !writer.flush(Self::PREFERENCES_FLUSH)
-        {
+        self.preferences_file.as_ref().map(crate::preferences::Writer::ticket)
+    }
+
+    /// `written` is the outcome of the wait (true when there was none).
+    pub(crate) fn finish_ui_preferences_flush(&mut self, written: bool) -> Result<(), String> {
+        if !written {
             return Err("Workspace preferences, including node groups, are still being written. Storage has not responded; try again in a moment.".into());
         }
         self.poll_ui_preferences();
@@ -734,7 +780,7 @@ impl MixerState {
         self.reduced_animation
     }
     pub fn set_reduced_animation(&mut self, value: bool) {
-        if self.applying || self.reduced_animation == value {
+        if self.reduced_animation == value {
             return;
         }
         self.reduced_animation = value;
@@ -744,7 +790,7 @@ impl MixerState {
         self.show_action_notifications
     }
     pub fn set_show_action_notifications(&mut self, value: bool) {
-        if self.applying || self.show_action_notifications == value {
+        if self.show_action_notifications == value {
             return;
         }
         self.show_action_notifications = value;
@@ -754,7 +800,7 @@ impl MixerState {
         self.right_click_drag_to_pan
     }
     pub fn set_right_click_drag_to_pan(&mut self, value: bool) {
-        if self.applying || self.right_click_drag_to_pan == value {
+        if self.right_click_drag_to_pan == value {
             return;
         }
         self.right_click_drag_to_pan = value;
@@ -764,7 +810,7 @@ impl MixerState {
         self.show_minimap
     }
     pub fn set_show_minimap(&mut self, value: bool) {
-        if self.applying || self.show_minimap == value {
+        if self.show_minimap == value {
             return;
         }
         self.show_minimap = value;
@@ -774,10 +820,28 @@ impl MixerState {
         self.automatically_check_for_updates
     }
     pub fn set_automatically_check_for_updates(&mut self, value: bool) {
-        if self.applying || self.automatically_check_for_updates == value {
+        if self.automatically_check_for_updates == value {
             return;
         }
         self.automatically_check_for_updates = value;
+        if !value {
+            self.automatically_download_updates = false;
+        }
+        self.save_ui_preferences();
+    }
+    pub fn automatically_download_updates(&self) -> bool {
+        self.automatically_download_updates
+    }
+    pub fn set_automatically_download_updates(&mut self, value: bool) {
+        if self.automatically_download_updates == value {
+            return;
+        }
+        self.automatically_download_updates = value;
+        // Downloads follow a check, so turning them on turns checks on;
+        // turning them off leaves the check as the user set it.
+        if value {
+            self.automatically_check_for_updates = true;
+        }
         self.save_ui_preferences();
     }
     pub fn device_visibility(&self) -> crate::availability::Visibility {
@@ -789,7 +853,7 @@ impl MixerState {
     }
     /// List visibility is local: no configure request and no history entry.
     pub fn set_device_visibility(&mut self, visibility: crate::availability::Visibility) {
-        if self.applying || self.device_visibility() == visibility {
+        if self.device_visibility() == visibility {
             return;
         }
         self.show_disabled_audio_devices = visibility.disabled;
@@ -907,13 +971,71 @@ impl MixerState {
     pub fn meter_audio_frames(&self) -> u64 {
         self.snapshot.as_ref().map_or(0, |s| s.status.audio_frames)
     }
+    /// Everything the window draws from the engine's side of the model.
+    pub(crate) fn drawn(&self) -> Drawn {
+        use std::hash::{Hash, Hasher};
+        let mut exact = std::collections::hash_map::DefaultHasher::new();
+        (&self.connection_status, &self.warning, &self.save_status, &self.processing_notice).hash(&mut exact);
+        (self.connected, self.restarting_engine, self.preparing_quit, self.preparing_update, self.update_health_mode).hash(&mut exact);
+        (self.pending.len(), self.next_edit_id, self.needs_initial_frame, self.layout_edit_blocked, self.processing_notice_sequence).hash(&mut exact);
+        (self.configuration_refresh_count, self.configuration_presentation_count, self.inventory_generation).hash(&mut exact);
+        let load = &self.processing_load;
+        (&load.label, &load.details, load.state, load.available, load.addition_advised, &load.notice, load.late).hash(&mut exact);
+        let (mut peaks, mut dynamics, mut frames) = (Vec::new(), Vec::new(), 0);
+        if let Some(snapshot) = &self.snapshot {
+            frames = snapshot.status.audio_frames;
+            (&snapshot.settings_state, &snapshot.settings_path, &snapshot.backup_path, &snapshot.log_path).hash(&mut exact);
+            (&snapshot.engine_version, snapshot.engine_pid, &snapshot.warning).hash(&mut exact);
+            for node in &snapshot.status.nodes {
+                (&node.id, node.channels, node.clipped, node.dynamics_frame > 0, node.spectrum_frame, node.spectrum_revision).hash(&mut exact);
+                let path = &node.path;
+                (&path.state, &path.message, &path.reason, &path.endpoint_id, path.rate, path.channels).hash(&mut exact);
+                peaks.extend([node.peak, node.peak_left, node.peak_right]);
+                dynamics.extend([node.gain_reduction_db, node.detector_db]);
+            }
+        }
+        Drawn { exact: exact.finish(), peaks, dynamics, load: [load.load, load.peak], frames }
+    }
     pub fn start_at_login(&self) -> bool {
         self.start_at_login
     }
     pub fn set_start_at_login(&mut self, value: bool) {
-        if self.can_edit() && !self.applying && self.start_at_login != value {
-            self.start_at_login = value;
-            self.edit(move |w| w.config.start_at_login = value);
+        if self.preview {
+            self.change_startup_registration(value, |_| Ok(()));
+        } else {
+            self.change_startup_registration(value, crate::platform::startup::set_enabled);
+        }
+    }
+    /// Only an explicit Settings action may change Windows sign-in registration.
+    fn change_startup_registration(&mut self, value: bool, set: impl FnOnce(bool) -> Result<(), String>) {
+        if !self.can_edit() || self.start_at_login == value {
+            return;
+        }
+        match set(value) {
+            Ok(()) => {
+                self.startup_error.clear();
+                self.start_at_login = value;
+                self.edit(move |w| w.config.start_at_login = value);
+            }
+            Err(error) => self.startup_error = format!("Could not update start at login: {error}"),
+        }
+        self.update_warning();
+    }
+
+    /// Shows what Windows has registered for this launcher. The saved
+    /// workspace preference never decides it.
+    pub fn refresh_startup_registration(&mut self) {
+        if !self.preview {
+            self.show_startup_registration(crate::platform::startup::is_registered());
+        }
+    }
+    fn show_startup_registration(&mut self, registered: Result<bool, String>) {
+        match registered {
+            Ok(value) => self.start_at_login = value,
+            Err(error) => {
+                self.startup_error = format!("Could not read start at login: {error}");
+                self.update_warning();
+            }
         }
     }
     pub fn settings_path(&self) -> String {
@@ -962,14 +1084,14 @@ impl MixerState {
     }
 
     pub(crate) fn finish_recovery(&mut self, command: &str, snapshot: Snapshot) -> Result<(), String> {
-        if matches!(command, "restoreBackup" | "startFresh") && snapshot.is_settings_usable() {
+        if matches!(command, vinemix_ipc::command::RESTORE_BACKUP | vinemix_ipc::command::START_FRESH) && snapshot.is_settings_usable() {
             self.pending.clear();
             self.unconfirmed_edit_batch = None;
             self.canvas_view = None;
             self.history.clear();
             self.recovery_pending = None;
         }
-        self.needs_initial_frame = command == "startFresh";
+        self.needs_initial_frame = command == vinemix_ipc::command::START_FRESH;
         self.accept(snapshot, true)
     }
 
@@ -985,29 +1107,29 @@ impl MixerState {
         self.apply_edit(Box::new(move |w| {
             change(w);
             Ok(())
-        }), false)
+        }))
         .is_ok()
     }
 
     /// A checked edit that may refuse; nothing is published on failure.
     pub fn try_edit(&mut self, change: impl Fn(&mut Workspace) -> Result<(), String> + Send + 'static) -> Result<(), String> {
-        self.apply_edit(Box::new(change), true)
+        self.apply_edit(Box::new(change))
     }
 
-    fn apply_edit(&mut self, operation: Box<EditFn>, checked: bool) -> Result<(), String> {
-        if self.applying || !self.can_edit() {
+    fn apply_edit(&mut self, operation: Box<EditFn>) -> Result<(), String> {
+        if !self.can_edit() {
             return Err("Wait for the audio engine before changing the workspace.".into());
         }
-        let _ = checked;
-        let before = self.desired.clone();
         let mut candidate = self.desired.clone();
         operation(&mut candidate)?;
         candidate.normalize_frames();
-        if self.layout_locked && history::changes_layout(&before.graph_state(), &candidate.graph_state()) {
+        if self.layout_locked && history::changes_layout(&self.desired.graph_state(), &candidate.graph_state()) {
             self.notify_layout_edit_blocked();
             return Err(LAYOUT_LOCKED_MESSAGE.into());
         }
-        self.desired = candidate;
+        // The workspace being replaced is the "before" of this edit: one
+        // copy per edit, not two.
+        let before = std::mem::replace(&mut self.desired, candidate);
         let frames_changed = before.frames != self.desired.frames;
         if before.config == self.desired.config {
             if !frames_changed {
@@ -1111,7 +1233,7 @@ impl MixerState {
     }
 
     pub fn begin_edit_gesture(&mut self, description: Option<&str>) {
-        if !self.applying && self.can_edit() {
+        if self.can_edit() {
             self.history.begin_gesture(description);
         }
     }
@@ -1132,7 +1254,7 @@ impl MixerState {
     }
 
     fn restore_history(&mut self, undo: bool) -> bool {
-        if self.applying || !self.can_edit() {
+        if !self.can_edit() {
             return false;
         }
         if self.layout_locked && (if undo { self.history.undo_changes_layout() } else { self.history.redo_changes_layout() }) {
@@ -1296,7 +1418,7 @@ impl MixerState {
         if response.ok {
             return self.acknowledge_pending(batch, response.snapshot);
         }
-        if response.error_code == "settings_write_failed" {
+        if response.error_code == vinemix_ipc::error_code::SETTINGS_WRITE_FAILED {
             // Validated but not persisted: keep the exact queue and history.
             self.save_error = format!("Changes are not saved. VineMix will keep retrying while it is running. {}", response.error);
             self.cadence.defer_retry(now, Some(Duration::from_secs(1)));
@@ -1374,9 +1496,9 @@ impl MixerState {
         }
         if configuration_changed {
             self.configuration_presentation_count += 1;
-            self.applying = true;
-            self.start_at_login = self.desired.config.start_at_login;
-            self.applying = false;
+            if self.preview {
+                self.start_at_login = self.desired.config.start_at_login;
+            }
         }
     }
 
@@ -1437,7 +1559,6 @@ impl MixerState {
         let applications_changed = !same_applications(&self.applications, &snapshot.applications);
         let audio_frames = snapshot.status.audio_frames;
         let revision = snapshot.configuration.revision;
-        let registered = snapshot.configuration.start_at_login;
         if inventory_changed {
             self.endpoints = snapshot.endpoints.clone();
             self.automatic_assignment_attempts.clear();
@@ -1529,36 +1650,11 @@ impl MixerState {
             self.reset_history_after_conflict("Another change affected a node or connection in the edit history.");
         }
         self.update_warning();
-        let _ = initial;
         self.apply_desired(configuration_changed);
         if self.has_settings_recovery() {
             self.save_status = "Recovery required · nothing is being saved".into();
         }
-        if !self.preview && self.can_edit() {
-            self.sync_startup(registered, crate::platform::startup::set_enabled);
-        }
         Ok(())
-    }
-
-    fn sync_startup(&mut self, desired: bool, set: impl FnOnce(bool) -> Result<(), String>) {
-        let now = self.now();
-        if self.registered_startup == Some(desired) && self.startup_retry.is_none()
-            || self.startup_retry.is_some_and(|(value, retry)| value == desired && now < retry)
-        {
-            return;
-        }
-        match set(desired) {
-            Ok(()) => {
-                self.registered_startup = Some(desired);
-                self.startup_retry = None;
-                self.startup_error.clear();
-            }
-            Err(error) => {
-                self.startup_retry = Some((desired, now + Duration::from_secs(30)));
-                self.startup_error = format!("Could not update start at login: {error}");
-            }
-        }
-        self.update_warning();
     }
 
     /// The connection failed: show it and wait for reconnection.
@@ -1705,10 +1801,7 @@ impl MixerState {
         let temporary = directory.join(format!(".vinemix-recovery-{}.tmp", crate::platform::random_hex_id()));
         let result = (|| -> Result<(), String> {
             vinemix_platform::create_new_durable(&temporary, json.as_bytes()).map_err(|()| "The recovery copy could not be written.".to_owned())?;
-            if path.exists() {
-                return Err("A file with that name already exists.".into());
-            }
-            std::fs::rename(&temporary, &path).map_err(|e| e.to_string())
+            place_new(&temporary, &path)
         })();
         let _ = std::fs::remove_file(&temporary);
         result
@@ -1812,6 +1905,63 @@ impl MixerState {
     }
 }
 
+/// What a poll can change on screen, in a form that can be compared: a hash
+/// of everything that must match exactly, and the readings that may drift a
+/// little without being worth a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct Drawn {
+    exact: u64,
+    /// Linear peaks, three per node.
+    peaks: Vec<f32>,
+    /// Gain reduction and detector level in dB, two per node.
+    dynamics: Vec<f32>,
+    /// Audio load and its busiest moment, in percent.
+    load: [f64; 2],
+    frames: u64,
+}
+
+impl Drawn {
+    // Each is below what its meter, one-decimal reading or bar can show.
+    const PEAK_STEP: f32 = 0.0005;
+    const DYNAMICS_STEP: f32 = 0.05;
+    const LOAD_STEP: f64 = 0.5;
+
+    fn differs_from(&self, painted: &Self) -> bool {
+        let moved = |now: &[f32], then: &[f32], step: f32| {
+            now.len() != then.len() || now.iter().zip(then).any(|(a, b)| (a - b).abs() > step || a.is_nan() != b.is_nan())
+        };
+        self.exact != painted.exact
+            || moved(&self.peaks, &painted.peaks, Self::PEAK_STEP)
+            || moved(&self.dynamics, &painted.dynamics, Self::DYNAMICS_STEP)
+            || self.load.iter().zip(&painted.load).any(|(a, b)| (a - b).abs() > Self::LOAD_STEP)
+    }
+}
+
+/// Decides which engine polls are worth a frame. The window used to be
+/// repainted after every poll, thirty times a second with nothing changing.
+#[derive(Debug, Default)]
+pub(crate) struct FrameGate {
+    painted: Option<Drawn>,
+    frames: Option<u64>,
+}
+
+impl FrameGate {
+    pub(crate) fn needs_frame(&mut self, drawn: Drawn) -> bool {
+        // While audio is not advancing, readings go stale by the clock (the
+        // dynamics display after a quarter second), which no comparison of
+        // snapshots can see: keep painting as before.
+        let stalled = self.frames.is_none_or(|frames| drawn.frames <= frames);
+        self.frames = Some(drawn.frames);
+        // Measured from the last frame painted, so slow drift cannot creep
+        // past the steps unseen.
+        if stalled || self.painted.as_ref().is_none_or(|painted| drawn.differs_from(painted)) {
+            self.painted = Some(drawn);
+            return true;
+        }
+        false
+    }
+}
+
 fn same_applications(left: &[ApplicationInfo], right: &[ApplicationInfo]) -> bool {
     left.len() == right.len()
         && left
@@ -1820,9 +1970,38 @@ fn same_applications(left: &[ApplicationInfo], right: &[ApplicationInfo]) -> boo
             .all(|(a, b)| a.process_id == b.process_id && a.name == b.name && a.executable_path == b.executable_path)
 }
 
+/// Moves a finished file to `destination` only if that name is free. The move
+/// itself refuses an existing name: checking first and then renaming would
+/// replace a file that appeared in between.
+fn place_new(temporary: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
+    if vinemix_platform::move_write_through(temporary, destination) {
+        return Ok(());
+    }
+    Err(if destination.exists() { "A file with that name already exists." } else { "The recovery copy could not be moved into place." }.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// N-33b: the recovery copy never replaces a file, including one that
+    /// appeared after any earlier look at the folder.
+    #[test]
+    fn a_recovery_copy_is_never_moved_over_an_existing_file() {
+        let directory = preferences_directory("place-new");
+        let (temporary, destination) = (directory.join("copy.tmp"), directory.join("workspace.json"));
+        std::fs::write(&temporary, b"new").unwrap();
+        std::fs::write(&destination, b"existing").unwrap();
+        let error = place_new(&temporary, &destination).unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"new");
+        std::fs::remove_file(&destination).unwrap();
+        place_new(&temporary, &destination).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+        assert!(!temporary.exists());
+        let _ = std::fs::remove_dir_all(directory);
+    }
 
     fn snapshot(revision: u64) -> Snapshot {
         let mut configuration = Configuration { version: 2, revision, ..Default::default() };
@@ -1946,16 +2125,73 @@ mod tests {
         assert_eq!(next.configuration.graph.nodes[0].gain_db, -8.0);
     }
 
+    /// AUD-09: only a poll that changes what is drawn asks for a frame.
     #[test]
-    fn failed_startup_registration_can_retry_after_backoff() {
-        let mut state = MixerState::new(true);
-        state.sync_startup(true, |_| Err("busy".into()));
-        assert_eq!(state.registered_startup, None);
-        state.sync_startup(true, |_| panic!("retry was not throttled"));
-        state.clock -= Duration::from_secs(31);
-        state.sync_startup(true, |_| Ok(()));
-        assert_eq!(state.registered_startup, Some(true));
+    fn a_poll_that_changes_nothing_drawn_requests_no_frame() {
+        let mut state = connected();
+        state.preview = false;
+        let poll = |state: &mut MixerState, frames: u64, peak: f32, path: &str| {
+            let mut next = snapshot(1);
+            next.status.audio_frames = frames;
+            let mut node = NodeStatus { id: "a".into(), peak, peak_left: peak, peak_right: peak, ..NodeStatus::default() };
+            node.path.state = path.into();
+            next.status.nodes = vec![node];
+            state.accept(next, false).unwrap();
+            state.drawn()
+        };
+        let mut gate = FrameGate::default();
+        assert!(gate.needs_frame(poll(&mut state, 2000, 0.25, "Running")), "the first poll is drawn");
+        assert!(!gate.needs_frame(poll(&mut state, 2240, 0.25, "Running")), "same readings while audio advances");
+        // Drift too small to see is skipped, but measured from the frame
+        // last painted so it cannot creep.
+        assert!(!gate.needs_frame(poll(&mut state, 2480, 0.2503, "Running")));
+        assert!(gate.needs_frame(poll(&mut state, 2720, 0.2506, "Running")));
+        assert!(!gate.needs_frame(poll(&mut state, 2960, 0.2506, "Running")));
+        assert!(gate.needs_frame(poll(&mut state, 3200, 0.2506, "Missing")), "a state change is drawn");
+        assert!(!gate.needs_frame(poll(&mut state, 3440, 0.2506, "Missing")));
+        assert!(gate.needs_frame(poll(&mut state, 3440, 0.2506, "Missing")), "stalled audio keeps the clock-driven displays current");
+        state.save_status = "Saving changes…".into();
+        let mut saving = state.drawn();
+        saving.frames += 240;
+        assert!(gate.needs_frame(saving), "status text is drawn");
+    }
+
+    /// N-07: a snapshot never changes the registration or the shown value.
+    #[test]
+    fn a_saved_workspace_cannot_turn_windows_sign_in_back_on() {
+        let mut state = connected();
+        state.preview = false;
+        state.desired.config.start_at_login = true;
+        state.start_at_login = false;
+        state.apply_desired(true);
+        assert!(!state.start_at_login());
+        state.show_startup_registration(Ok(true));
+        assert!(state.start_at_login());
+        state.show_startup_registration(Err("denied".into()));
+        assert!(state.start_at_login());
+        assert!(state.startup_error.contains("denied"));
+    }
+
+    #[test]
+    fn startup_registration_changes_only_on_a_successful_explicit_choice() {
+        let mut state = connected();
+        state.change_startup_registration(true, |_| Err("busy".into()));
+        assert!(!state.start_at_login());
+        assert!(!state.desired.config.start_at_login);
+        assert!(state.startup_error.contains("busy"));
+        state.change_startup_registration(true, |enabled| {
+            assert!(enabled);
+            Ok(())
+        });
+        assert!(state.start_at_login());
+        assert!(state.desired.config.start_at_login);
         assert!(state.startup_error.is_empty());
+        state.change_startup_registration(true, |_| panic!("unchanged setting must not write"));
+        state.change_startup_registration(false, |enabled| {
+            assert!(!enabled);
+            Ok(())
+        });
+        assert!(!state.start_at_login());
     }
 
     /// An edit outside a drag is saved by the configure that applies it, and
@@ -2038,6 +2274,57 @@ mod tests {
         let mut chosen = MixerState::new(true);
         chosen.load_ui_preferences_json(br#"{"automaticallyCheckForUpdates":true}"#).unwrap();
         assert!(chosen.automatically_check_for_updates());
+        assert!(!chosen.automatically_download_updates());
+        chosen.set_automatically_download_updates(true);
+        let saved = chosen.serialize_ui_preferences();
+        let mut reopened = MixerState::new(true);
+        reopened.load_ui_preferences_json(saved.as_bytes()).unwrap();
+        assert!(reopened.automatically_download_updates());
+        // AUD-01: unticking automatic downloads leaves the daily check on.
+        reopened.set_automatically_download_updates(false);
+        assert!(reopened.automatically_check_for_updates());
+        assert!(reopened.serialize_ui_preferences().contains(r#""automaticallyCheckForUpdates":true"#));
+        reopened.set_automatically_download_updates(true);
+        reopened.set_automatically_check_for_updates(false);
+        assert!(!reopened.automatically_download_updates());
+        // Downloads need the check, so asking for them turns it on.
+        reopened.set_automatically_download_updates(true);
+        assert!(reopened.automatically_check_for_updates());
+    }
+
+    /// N-06: the settings file writes `direct` only while it is on, so a
+    /// held adjustment has to add the key to a base without it and take it
+    /// away from a base that has it.
+    #[test]
+    fn adjustment_replays_a_key_that_appears_or_disappears() {
+        let off = snapshot(1).configuration;
+        let output = off.graph.nodes.iter().position(|n| n.kind == "output").unwrap();
+        let mut on = off.clone();
+        on.graph.nodes[output].direct = true;
+        on.graph.nodes[output].gain_db = -12.0;
+
+        let turned_on = Adjustment::for_nodes(&off, &on, None).unwrap();
+        let mut replayed = off.clone();
+        turned_on.apply(&mut replayed).unwrap();
+        assert!(replayed.graph.nodes[output].direct);
+        assert_eq!(replayed.graph.nodes[output].gain_db, -12.0);
+
+        let mut back = on.clone();
+        back.graph.nodes[output].direct = false;
+        let turned_off = Adjustment::for_nodes(&on, &back, None).unwrap();
+        let mut replayed = on.clone();
+        turned_off.apply(&mut replayed).unwrap();
+        assert!(!replayed.graph.nodes[output].direct);
+        // Replayed onto a base where the key is already gone, it is a no-op.
+        let mut replayed = off.clone();
+        turned_off.apply(&mut replayed).unwrap();
+        assert_eq!(replayed, off);
+        // On, then off, within one held adjustment ends off.
+        let both = Adjustment::for_nodes(&on, &back, Some(&turned_on)).unwrap();
+        let mut replayed = off.clone();
+        both.apply(&mut replayed).unwrap();
+        assert!(!replayed.graph.nodes[output].direct);
+        assert_eq!(replayed.graph.nodes[output].gain_db, -12.0);
     }
 
     /// RUST-REV-010 / RUST-REV-011: the window asks only for what it shows.

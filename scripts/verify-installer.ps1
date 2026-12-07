@@ -184,6 +184,7 @@ function Require-DriverPagePolicy([string]$Name) {
         'DRIVER_POLICY_TESTMODE: VB=0 VAC=0;' = 'Isolated test mode never selects real driver installation.'
         'DRIVER_POLICY_ORDER: VAC Lite,VB-CABLE;' = 'The shared driver dispatcher invokes VAC Lite before VB-CABLE in its inert fixture.'
         'DRIVER_POLICY_RESTART: VAC=0 VB=1 explicit=1;' = 'Confirmed VAC installation does not invent a reboot requirement; VB-CABLE and explicit restart results do require it.'
+        'SETUP_ARGUMENT_QUOTING: trailing backslashes doubled;' = 'A path ending in a backslash cannot escape the closing quote of a helper argument.'
     }
     foreach ($marker in $policyCases.Keys) { Require ($logText.Contains($marker)) $policyCases[$marker] }
     Require ($logText.Contains('DRIVER_CHOICES_DEFAULTS: VB=0 VAC=0 terms=0;')) 'The real silent test wizard finishes fixture verification with drivers and consent unselected, including during repair.'

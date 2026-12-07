@@ -21,7 +21,7 @@ function Get-PackageActivationComparableConfiguration($Configuration) {
             # Only wholly absent records receive defaults. Explicit null,
             # partial/custom records and unknown fields remain detectable.
             @{Name='echo';Value=[pscustomobject][ordered]@{timeMs=300;repeats=3;mix=.25}},
-            @{Name='distortion';Value=[pscustomobject][ordered]@{driveDb=6;toneHz=6000;mix=.5;outputDb=-6}}
+            @{Name='distortion';Value=[pscustomobject][ordered]@{driveDb=6;toneHz=6000;mix=.5;outputDb=0}}
         )) {
             if (-not $node.PSObject.Properties[$field.Name]) {
                 $node | Add-Member -NotePropertyName $field.Name -NotePropertyValue $field.Value

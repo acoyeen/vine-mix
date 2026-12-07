@@ -47,7 +47,4 @@ __pycache__/
 /CLAUDE.local.md
 /.claude/
 /.codex/
-/docs/IDEAS.md
-/docs/IDEAS_IMPLEMENTED.md
-/docs/IDEAS_LATER.md
-/docs/TWEAKS.md
+/docs/ideas/

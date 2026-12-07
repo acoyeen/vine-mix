@@ -168,7 +168,7 @@ impl ProcessIdentity {
             && !self.image_path.is_empty()
             && self.image_path.chars().count() <= 1024
             && Path::new(&self.image_path).is_absolute()
-            && files::equal_hash(&self.sha256, &self.sha256)
+            && files::is_hash(&self.sha256)
     }
 
     /// `WindowsUpdatePlatform.SameProcess`.

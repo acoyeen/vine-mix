@@ -476,7 +476,17 @@ pub fn replace_standalone(context: &Verified) -> Result<()> {
     let result = replace().map_err(failure);
     // The handle follows the old file if it becomes the retained backup.
     let restore = original.set_permissions(permissions).map_err(|e| format!("The original launcher's attributes could not be restored. {e}"));
-    result.and(restore)
+    replace_outcome(result, restore)
+}
+
+/// The launcher was replaced or it was not. Putting Read-only back on the
+/// old file is tidying: its failure alone must not send a completed
+/// replacement to recovery, and is only added to a real failure's message.
+pub(super) fn replace_outcome(replaced: Result<()>, restored: Result<()>) -> Result<()> {
+    match (replaced, restored) {
+        (Err(replace), Err(restore)) => Err(format!("{replace} {restore}")),
+        (replaced, _) => replaced,
+    }
 }
 
 /// The payload present after Setup, limited to the old and new inventories.
@@ -538,7 +548,7 @@ pub fn installed_inventory(context: &Verified, version: &str, numeric_version: O
         let file = files::relative_file(&directory, &relative)?;
         protect_settings(context, &file)?;
         total = total.saturating_add(size);
-        if size <= 0 || size > transaction::MAXIMUM_ASSET_BYTES || total > 2 * transaction::MAXIMUM_ASSET_BYTES || !files::equal_hash(&digest, &digest) || entries.contains_key(&relative.to_lowercase()) {
+        if size <= 0 || size > transaction::MAXIMUM_ASSET_BYTES || total > 2 * transaction::MAXIMUM_ASSET_BYTES || !files::is_hash(&digest) || entries.contains_key(&relative.to_lowercase()) {
             return Err("The installed package inventory is invalid or ambiguous.".into());
         }
         if files::file_size(&file)? != size as u64 || !files::equal_hash(&files::hash(&file)?, &digest) {

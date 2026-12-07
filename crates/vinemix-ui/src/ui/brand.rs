@@ -48,6 +48,16 @@ impl std::fmt::Debug for Wordmark {
 }
 
 impl Wordmark {
+    pub fn paint_startup(&mut self, ui: &egui::Ui, status: &str, opacity: f32) {
+        use super::theme;
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, theme::WINDOW.gamma_multiply(opacity));
+        let logo = Rect::from_center_size(rect.center() - Vec2::new(0.0, 16.0), Vec2::new(222.0, 44.0));
+        self.paint(ui, logo, theme::TEXT.gamma_multiply(opacity));
+        ui.painter().text(rect.center() + Vec2::new(0.0, 33.0), egui::Align2::CENTER_CENTER, status,
+            theme::font(14.0, theme::Weight::Regular), theme::MUTED.gamma_multiply(opacity));
+    }
+
     /// Paints the artwork fitted into `rect` (106 × 20 points in the title bar).
     pub fn paint(&mut self, ui: &egui::Ui, rect: Rect, ink: Color32) {
         let bounds = painted_bounds();

@@ -4,10 +4,11 @@
 //! immutable, hash-named cache under `%LOCALAPPDATA%\VineMix\runtime`.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 
-use crate::update::files;
+use crate::update::{files, prune};
 
 pub const ENGINE: &str = "VineMix.Engine.exe";
 const MAXIMUM_PAYLOAD: u64 = 128 * 1024 * 1024;
@@ -54,10 +55,6 @@ mod embedded {
     pub static MANIFEST: &[u8] = &[];
 }
 
-fn is_hash(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn read_manifest() -> Result<RuntimeManifest, String> {
     if embedded::MANIFEST.is_empty() {
         return Err("The standalone VineMix runtime manifest is missing.".into());
@@ -71,7 +68,7 @@ fn read_manifest() -> Result<RuntimeManifest, String> {
         || manifest.engine != ENGINE
         || manifest.archive_size == 0
         || manifest.archive_size > MAXIMUM_PAYLOAD
-        || !is_hash(&manifest.archive_sha256)
+        || !files::is_hash(&manifest.archive_sha256)
         || manifest.files.len() < REQUIRED.len()
         || manifest.files.len() > 100
         || !manifest.files.iter().all(|f| names.insert(f.path.to_lowercase()))
@@ -81,7 +78,7 @@ fn read_manifest() -> Result<RuntimeManifest, String> {
     let mut total = 0u64;
     for file in &manifest.files {
         files::validate_runtime_path(&file.path)?;
-        if file.size > MAXIMUM_PAYLOAD || !is_hash(&file.sha256) {
+        if file.size > MAXIMUM_PAYLOAD || !files::is_hash(&file.sha256) {
             return Err("Runtime file metadata is invalid.".into());
         }
         total = total.checked_add(file.size).ok_or("Runtime file metadata is invalid.")?;
@@ -247,8 +244,11 @@ fn resolve_standalone(manifest: &RuntimeManifest, root: &Path) -> Result<PathBuf
     let hash = manifest.archive_sha256.to_lowercase();
     let cache = root.join(&hash);
     let sid = vinemix_platform::current_user_sid().map_err(|_| "Windows user identity is unavailable.".to_owned())?;
-    let _guard = RuntimeMutex::acquire(&format!("Local\\VineMix.Runtime.{sid}.{hash}"))?;
+    let _guard = RuntimeMutex::acquire(&mutex_name(&sid, &hash), PREPARE_WAIT)?;
     if validate_cache(&cache, manifest) {
+        // The folder's time records the last use, which is what tells a
+        // cache another release still starts from one left behind.
+        let _ = files::set_modified(&cache, SystemTime::now());
         return Ok(cache.join(ENGINE));
     }
     // Never replace individual loaded files: keep a corrupt cache for
@@ -273,18 +273,83 @@ fn resolve_standalone(manifest: &RuntimeManifest, root: &Path) -> Result<PathBuf
     Ok(cache.join(ENGINE))
 }
 
+/// Removes what earlier standalone releases and failed repairs left in the
+/// runtime folder: caches other than this build's that nothing has started
+/// from for `age`, and staging or set-aside folders that old. Returns how
+/// many folders went.
+pub fn prune_cache(age: Duration, now: SystemTime) -> usize {
+    let current = if standalone() {
+        // Without the manifest this build's own cache cannot be told apart.
+        let Ok(manifest) = read_manifest() else { return 0 };
+        Some(manifest.archive_sha256.to_lowercase())
+    } else {
+        None
+    };
+    let Ok(sid) = vinemix_platform::current_user_sid() else { return 0 };
+    prune_cache_in(&crate::paths::data_directory().join("runtime"), current.as_deref(), &sid, age, now)
+}
+
+fn prune_cache_in(root: &Path, current: Option<&str>, sid: &str, age: Duration, now: SystemTime) -> usize {
+    if !root.is_dir() || files::no_reparse(root).is_err() {
+        return 0;
+    }
+    let mut removed = 0;
+    for (name, directory) in prune::folders(root) {
+        if name.starts_with(prune::REMOVING) {
+            removed += usize::from(files::remove_tree(&directory, root).is_ok());
+            continue;
+        }
+        if !prune::older_than(&directory, age, now) {
+            continue;
+        }
+        if files::is_hash(&name) {
+            let hash = name.to_lowercase();
+            if current == Some(hash.as_str()) {
+                continue;
+            }
+            // A release starting from this cache holds the same lock, and
+            // waits for it here, then extracts again.
+            let Ok(_guard) = RuntimeMutex::acquire(&mutex_name(sid, &hash), 0) else { continue };
+            removed += usize::from(!in_use(&directory) && prune::remove(&directory, root));
+        } else if is_leftover(&name) {
+            removed += usize::from(prune::remove(&directory, root));
+        }
+    }
+    removed
+}
+
+/// `.staging-<id>` or `<hash>.invalid-<id>`, as `resolve_standalone` names
+/// a failed stage and a cache it set aside.
+fn is_leftover(name: &str) -> bool {
+    let is_id = |id: &str| prune::is_hex(id, 32);
+    name.strip_prefix(".staging-").is_some_and(is_id) || name.split_once(".invalid-").is_some_and(|(hash, id)| files::is_hash(hash) && is_id(id))
+}
+
+/// Whether a file of the cache is open elsewhere, as a running engine's is.
+fn in_use(directory: &Path) -> bool {
+    let mut present = Vec::new();
+    all_files(directory, &mut present).is_err() || present.iter().any(|file| std::fs::OpenOptions::new().read(true).write(true).open(file).is_err())
+}
+
+fn mutex_name(sid: &str, hash: &str) -> String {
+    format!("Local\\VineMix.Runtime.{sid}.{hash}")
+}
+
+/// How long a start waits for another one preparing the same runtime.
+const PREPARE_WAIT: u32 = 45_000;
+
 /// A named mutex held while preparing the runtime cache.
 struct RuntimeMutex(windows::Win32::Foundation::HANDLE);
 
 impl RuntimeMutex {
-    fn acquire(name: &str) -> Result<Self, String> {
+    fn acquire(name: &str, wait_milliseconds: u32) -> Result<Self, String> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
         let wide = crate::platform::wide(name);
         // SAFETY: named mutex owned by the result.
         let handle = unsafe { CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) }.map_err(|e| e.message())?;
         // SAFETY: valid handle.
-        let result = unsafe { WaitForSingleObject(handle, 45_000) };
+        let result = unsafe { WaitForSingleObject(handle, wait_milliseconds) };
         if result != WAIT_OBJECT_0 && result != WAIT_ABANDONED {
             // SAFETY: owned handle.
             unsafe {
@@ -387,6 +452,68 @@ mod tests {
         assert!(validate_cache(&root, &manifest));
         std::fs::write(root.join("extra.txt"), b"x").unwrap();
         assert!(!validate_cache(&root, &manifest), "unexpected files invalidate the cache");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// AUD-04: caches of earlier releases stop accumulating, and nothing a
+    /// running or current VineMix needs is touched.
+    #[test]
+    fn only_unused_runtime_caches_and_old_leftovers_are_pruned() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DAY: Duration = Duration::from_secs(24 * 3600);
+        let root = std::env::temp_dir().join(format!("vinemix-runtime-prune-{}-{}", std::process::id(), crate::platform::random_hex_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sid = format!("test-{}", crate::platform::random_hex_id());
+        let now = SystemTime::now();
+        let folder = |name: String, days: u32| {
+            let directory = root.join(name);
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join(ENGINE), b"engine").unwrap();
+            files::set_modified(&directory, now - DAY * days).unwrap();
+            directory
+        };
+        let hash = |digit: &str| digit.repeat(64);
+        let id = crate::platform::random_hex_id;
+        let current = folder(hash("a"), 400);
+        let unused = folder(hash("b"), 31);
+        let used_lately = folder(hash("c"), 29);
+        let running = folder(hash("d"), 400);
+        let preparing = folder(hash("e"), 400);
+        let stage = folder(format!(".staging-{}", id()), 31);
+        let fresh_stage = folder(format!(".staging-{}", id()), 0);
+        let set_aside = folder(format!("{}.invalid-{}", hash("f"), id()), 31);
+        let half_removed = folder(format!("{}{}-{}", prune::REMOVING, id(), hash("9")), 0);
+        let unfamiliar = folder("notes".into(), 400);
+        std::fs::write(root.join(hash("8")), b"a file, not a cache").unwrap();
+        // A loaded engine image refuses a second writer.
+        let engine = std::fs::OpenOptions::new().read(true).share_mode(0).open(running.join(ENGINE)).unwrap();
+        // Another VineMix holds the lock of the runtime it is starting from.
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let name = mutex_name(&sid, &hash("e"));
+        let holder = std::thread::spawn(move || {
+            let _guard = RuntimeMutex::acquire(&name, 0).unwrap();
+            locked.send(()).unwrap();
+            let _ = released.recv();
+        });
+        is_locked.recv().unwrap();
+
+        assert_eq!(prune_cache_in(&root, Some(&hash("a")), &sid, DAY * 30, now), 4);
+        for gone in [&unused, &stage, &set_aside, &half_removed] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        for kept in [&current, &used_lately, &running, &preparing, &fresh_stage, &unfamiliar] {
+            assert!(kept.join(ENGINE).is_file(), "{}", kept.display());
+        }
+        assert!(root.join(hash("8")).is_file());
+        assert!(prune::folders(&root).iter().all(|(name, _)| !name.starts_with(prune::REMOVING)));
+
+        // Once the engine has stopped and the other start is over, they go too.
+        drop(engine);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(prune_cache_in(&root, Some(&hash("a")), &sid, DAY * 30, now), 2);
+        assert!(!running.exists() && !preparing.exists() && current.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

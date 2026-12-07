@@ -190,3 +190,40 @@ fn concurrent_stops_complete_before_restart() {
     drop(engine);
     let _ = std::fs::remove_dir_all(settings.parent().unwrap());
 }
+
+/// AUD-14: shutdown is never refused. When the last adjustment cannot be
+/// saved the engine says so in its reply and stops all the same; a refusal
+/// only made the desktop wait and then end the process.
+#[test]
+fn shutdown_proceeds_and_reports_a_failed_save() {
+    let settings = temp_settings("shutdown-save");
+    let engine = Engine::new(Some(settings.clone())).unwrap();
+    let mut configuration = engine.snapshot()["configuration"].clone();
+    let revision = configuration["revision"].as_u64().unwrap();
+    configuration["graph"]["nodes"][0]["name"] = json!("Dragged");
+    let applied = request(
+        &engine,
+        json!({"protocolVersion": 1, "command": "configure", "configuration": configuration, "expectedRevision": revision, "persist": false}),
+    );
+    assert_eq!(applied["ok"], true, "{applied}");
+    // The store cannot create its temporary file: a folder has that name.
+    let blocker = settings.with_extension("json.new");
+    std::fs::create_dir(&blocker).unwrap();
+    let (text, shutdown) = respond(&engine, br#"{"protocolVersion":1,"requestId":"q","command":"shutdown"}"#);
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert!(shutdown, "{reply}");
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["requestId"], "q");
+    assert_eq!(reply["saveError"], "Settings could not be written completely.");
+    assert!(!settings.exists(), "nothing was saved");
+    // With the obstacle gone the same request saves and reports nothing.
+    std::fs::remove_dir(&blocker).unwrap();
+    let (text, shutdown) = respond(&engine, br#"{"protocolVersion":1,"command":"shutdown"}"#);
+    let reply: Value = serde_json::from_str(&text).unwrap();
+    assert!(shutdown);
+    assert!(reply.get("saveError").is_none(), "{reply}");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(saved["graph"]["nodes"][0]["name"], "Dragged");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(settings.parent().unwrap());
+}

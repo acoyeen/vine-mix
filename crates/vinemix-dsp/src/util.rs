@@ -26,9 +26,14 @@ pub fn linear(db: f32) -> f32 {
     10f32.powf(db.clamp(-180.0, 36.0) / 20.0)
 }
 
-/// Saturates to the representable range, or to full scale at a sink.
+/// Saturates to the representable range, or to full scale at a sink. A NaN
+/// or an infinity becomes silence: `clamp` passes NaN through, and one in a
+/// node's buffer would reach the state of every effect downstream.
 #[inline]
 pub fn bounded(sample: f64, sink: bool) -> f32 {
+    if !sample.is_finite() {
+        return 0.0;
+    }
     let maximum = if sink { 1.0 } else { f64::from(f32::MAX) };
     sample.clamp(-maximum, maximum) as f32
 }
@@ -114,6 +119,11 @@ mod tests {
     fn bounded_and_linear() {
         assert_eq!(bounded(2.0, true), 1.0);
         assert_eq!(bounded(1e300, false), f32::MAX);
+        for sink in [false, true] {
+            for sample in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(bounded(sample, sink), 0.0, "{sample} is silence, not a sample");
+            }
+        }
         assert_eq!(linear(0.0), 1.0);
         assert_eq!(denormal(1e-31), 0.0);
     }

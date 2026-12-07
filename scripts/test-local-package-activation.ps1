@@ -224,7 +224,7 @@ public static class PackageActivationMutexFixture {
     Check (($legacyConfiguration | ConvertTo-Json -Depth 20 -Compress) -ceq $legacyJson) 'Compatibility comparison never mutates the original configuration.'
     $creativeDefaults = @{
         echo = [pscustomobject][ordered]@{timeMs=300;repeats=3;mix=.25}
-        distortion = [pscustomobject][ordered]@{driveDb=6;toneHz=6000;mix=.5;outputDb=-6}
+        distortion = [pscustomobject][ordered]@{driveDb=6;toneHz=6000;mix=.5;outputDb=0}
     }
     $explicitDefaults = Clone $comparable
     foreach ($name in @('echo','distortion')) {

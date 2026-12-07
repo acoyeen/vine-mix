@@ -225,6 +225,25 @@ impl Writer {
     /// Waits until every submitted save has been written, up to `timeout`.
     /// Returns false if storage has not answered in time.
     pub fn flush(&self, timeout: Duration) -> bool {
+        self.ticket().wait(timeout)
+    }
+
+    /// A handle for waiting on the saves submitted so far without borrowing
+    /// the writer, so its owner's lock can be released during the wait.
+    pub fn ticket(&self) -> Ticket {
+        Ticket { shared: Arc::clone(&self.shared) }
+    }
+}
+
+/// See [`Writer::ticket`].
+#[derive(Debug)]
+pub struct Ticket {
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+}
+
+impl Ticket {
+    /// As [`Writer::flush`].
+    pub fn wait(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut state = guard(&self.shared);
         while state.pending.is_some() || state.writing {

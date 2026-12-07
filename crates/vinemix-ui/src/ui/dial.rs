@@ -175,11 +175,9 @@ impl Spec {
 
     /// Parses entry text, accepting the unit suffix and a Unicode minus.
     pub fn parse(&self, text: &str) -> Option<f64> {
-        let mut text = text.replace('−', "-").trim().to_owned();
-        if !self.unit.is_empty() && text.to_lowercase().ends_with(&self.unit.to_lowercase()) {
-            text = text[..text.len() - self.unit.len()].trim_end().to_owned();
-        }
-        let value = parse_number(&text)?;
+        let text = text.replace('−', "-");
+        let text = text.trim();
+        let value = parse_number(strip_unit(text, self.unit).map_or(text, str::trim_end))?;
         (value.is_finite() && value >= self.minimum && value <= self.maximum && (!self.integer || value == value.trunc())).then_some(value)
     }
 
@@ -236,6 +234,17 @@ fn default_description(label: &str) -> String {
         "Width / Q" => "Sets the band's width. Higher Q affects a narrower range of frequencies.".into(),
         _ => format!("Adjusts {}.", label.to_lowercase()),
     }
+}
+
+/// `text` without `unit` at its end, compared ignoring case. The cut is
+/// found in `text` itself: lower-casing can change how many bytes a
+/// character takes, so the unit's length does not say where it starts.
+fn strip_unit<'a>(text: &'a str, unit: &str) -> Option<&'a str> {
+    if unit.is_empty() {
+        return None;
+    }
+    let unit = unit.to_lowercase();
+    text.char_indices().map(|(start, _)| start).find(|&start| text[start..].to_lowercase() == unit).map(|start| &text[..start])
 }
 
 /// The user's decimal separator (current culture).
@@ -633,6 +642,24 @@ mod tests {
         let ratio = Spec::new("r", "Ratio", 1.0, 20.0, 0.1, ":1", 4.0, Variant::Tile).format("0.0##");
         assert_eq!(ratio.format_value(4.0), "4.0:1");
         assert_eq!(ratio.format_exact(4.123_45), "4.12345:1");
+    }
+
+    /// N-10: the Kelvin sign lower-cases to a one-byte `k` but takes three
+    /// bytes itself, so cutting the unit's byte length off the entry split
+    /// that character and panicked.
+    #[test]
+    fn a_unit_typed_in_another_case_or_width_is_stripped_safely() {
+        let spec = Spec::new("f", "Cutoff", 0.0, 20.0, 0.1, "k", 1.0, Variant::Row);
+        assert_eq!(spec.parse("5\u{212A}"), Some(5.0));
+        assert_eq!(spec.parse("5 K"), Some(5.0));
+        assert_eq!(spec.parse("5k"), Some(5.0));
+        assert_eq!(spec.parse("\u{212A}"), None);
+        let level = Spec::new("g", "Level", -60.0, 12.0, 0.1, "dB", 0.0, Variant::Row);
+        assert_eq!(level.parse(" -6.5 DB "), Some(-6.5));
+        assert_eq!(level.parse("-6.5"), Some(-6.5));
+        assert_eq!(level.parse("-6.5 d"), None);
+        assert_eq!(level.parse("dB"), None);
+        assert_eq!(strip_unit("5", ""), None);
     }
 }
 

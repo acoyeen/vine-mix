@@ -97,13 +97,27 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temporary = PathBuf::from(format!("{}.{}.tmp", destination.display(), std::process::id()));
-    let written = std::fs::write(&temporary, text.as_bytes()).and_then(|()| std::fs::rename(&temporary, &destination));
-    if temporary.exists() {
+    write_report(&destination, &text).map_err(|e| e.to_string())?;
+    Ok(if vb.succeeded && vac.succeeded && application.succeeded { ExitCode::SUCCESS } else { ExitCode::from(2) })
+}
+
+fn report_temporary(destination: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.{}.tmp", destination.display(), std::process::id()))
+}
+
+fn write_report(destination: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporary = report_temporary(destination);
+    // The name is predictable. `create_new` refuses a file or link already
+    // there instead of writing through it; that file is then left alone.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&temporary, destination));
+    if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    written.map_err(|e| e.to_string())?;
-    Ok(if vb.succeeded && vac.succeeded && application.succeeded { ExitCode::SUCCESS } else { ExitCode::from(2) })
+    written
 }
 
 fn main() -> ExitCode {
@@ -115,5 +129,30 @@ fn main() -> ExitCode {
             eprintln!("Setup detection could not finish ({error}).");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N-30: a file already at the report's temporary name is neither
+    /// written through nor removed, and no report is produced from it.
+    #[test]
+    fn the_report_never_writes_through_an_existing_temporary_file() {
+        let directory = std::env::temp_dir().join(format!("vinemix-setup-helper-report-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("detect.ini");
+        write_report(&destination, "[VBCable]\r\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "[VBCable]\r\n");
+        assert!(!report_temporary(&destination).exists());
+
+        std::fs::write(report_temporary(&destination), b"planted").unwrap();
+        let error = write_report(&destination, "[VAC]\r\n").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(report_temporary(&destination)).unwrap(), b"planted");
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "[VBCable]\r\n");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

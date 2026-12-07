@@ -111,7 +111,7 @@ fn item_height(ctx: &egui::Context, item: &Item, width: f32) -> f32 {
     match item {
         Item::Status => 32.0,
         Item::VirtualDevice | Item::Device | Item::App | Item::Mute => 30.0,
-        Item::Mono => 36.0,
+        Item::Mono | Item::Direct => 36.0,
         Item::Choice(_) => 35.0,
         Item::Caption(_) => line(12.0) + 4.0,
         Item::Note(text) => widgets::wrapped_height(ctx, text, theme::font(11.0, Weight::Regular), width) + 9.0,
@@ -357,6 +357,9 @@ impl std::fmt::Debug for Env<'_> {
 /// Requests a node makes of the workspace.
 pub enum Action {
     Edit(String, Box<dyn Fn(&mut GraphNode) + Send>),
+    /// An edit that reaches beyond one node (a setting that belongs to a
+    /// device several nodes share). It reads the graph when it is applied.
+    EditGraph(Box<dyn Fn(&mut AudioGraph) + Send>),
     BeginGesture,
     EndGesture,
     Message(String, bool),
@@ -371,6 +374,7 @@ impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Edit(id, _) => write!(f, "Edit({id})"),
+            Self::EditGraph(_) => f.write_str("EditGraph"),
             Self::BeginGesture => f.write_str("BeginGesture"),
             Self::EndGesture => f.write_str("EndGesture"),
             Self::Message(m, e) => write!(f, "Message({m}, {e})"),
@@ -381,6 +385,10 @@ impl std::fmt::Debug for Action {
         }
     }
 }
+
+/// Hover text for the Direct button on a Listening output.
+pub const DIRECT_HELP: &str =
+    "Direct output\nOn · Hidden from screen shares and recorders; other apps cannot use this device\nOff · Shared with other apps";
 
 fn edit(actions: &mut Vec<Action>, id: &str, change: impl Fn(&mut GraphNode) + Send + 'static) {
     actions.push(Action::Edit(id.to_owned(), Box::new(change)));
@@ -900,14 +908,18 @@ fn paint_warning_icon(painter: &egui::Painter, rect: Rect) {
     painter.rect_filled(Rect::from_min_max(p(8.0, 12.0), p(10.0, 14.0)), 0.0, theme::PANEL);
 }
 
+/// How soon a problem notice needs repainting: only a pulsing one moves.
+fn warning_pulse_interval(reduced_animation: bool, system_animation: bool) -> Option<std::time::Duration> {
+    (!reduced_animation && system_animation).then_some(std::time::Duration::from_millis(33))
+}
+
 /// Availability warnings pulse only the selected device text.
-fn warning_text_color(env: &Env<'_>, detail_full: bool) -> Color32 {
-    let reduced = !detail_full || env.reduced_animation || !crate::platform::client_area_animation();
-    if reduced {
+fn warning_text_color(now: f64, pulses: bool) -> Color32 {
+    if !pulses {
         return theme::METER_HIGH;
     }
     let period = 1.6;
-    let phase = (env.now % period) / period;
+    let phase = (now % period) / period;
     // Sine ease in-out, red → normal → red.
     let t = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
     let eased = (1.0 - (std::f64::consts::PI * t).cos()) / 2.0;
@@ -942,8 +954,11 @@ impl ItemCtx<'_, '_> {
 
     fn device_text_color(&self) -> Color32 {
         if self.notice.is_some_and(|n| n.kind == NoticeKind::Problem) {
-            self.ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            warning_text_color(self.env, true)
+            let interval = warning_pulse_interval(self.env.reduced_animation, crate::platform::client_area_animation());
+            if let Some(interval) = interval {
+                self.ui.ctx().request_repaint_after(interval);
+            }
+            warning_text_color(self.env.now, interval.is_some())
         } else {
             theme::TEXT
         }
@@ -1047,6 +1062,20 @@ impl ItemCtx<'_, '_> {
                         n.device.channel = -1;
                         n.mono = value;
                     });
+                }
+            }
+            Item::Direct => {
+                let r = self.screen(Rect::from_min_size(rect.min + Vec2::new(0.0, 6.0), Vec2::new(rect.width(), 30.0)));
+                // The setting belongs to the device: outputs that share one
+                // show and change it together.
+                let direct = graph::bindings::device_is_direct(self.env.graph, node);
+                let style = ButtonStyle::state(direct, theme::BRAND_ACTION, theme::BRAND_ACTION_TEXT, 13.0);
+                let response = widgets::button(self.ui, self.id.with("direct"), r, "Direct", style, self.env.can_edit, s)
+                    .tip(DIRECT_HELP);
+                if response.clicked() {
+                    let value = !direct;
+                    let id = node.id.clone();
+                    self.actions.push(Action::EditGraph(Box::new(move |g| graph::bindings::set_device_direct(g, &id, value))));
                 }
             }
             Item::Mute => {
@@ -1276,10 +1305,8 @@ impl ItemCtx<'_, '_> {
                 return;
             }
             let binding = choice.binding(-1);
-            edit(self.actions, &node.id, move |n| {
-                n.device = binding.clone();
-                n.auto_assign_device = binding.assigned();
-            });
+            let id = node.id.clone();
+            self.actions.push(Action::EditGraph(Box::new(move |g| graph::bindings::assign_device(g, &id, &binding))));
         }
     }
 
@@ -1384,6 +1411,16 @@ mod picker_cache_tests {
             audio_frames: 0,
             acknowledged: None,
         }
+    }
+
+    /// AUD-09: a problem notice that does not pulse asks for no repaints.
+    #[test]
+    fn a_still_problem_notice_requests_no_repaints() {
+        assert_eq!(warning_pulse_interval(true, true), None);
+        assert_eq!(warning_pulse_interval(false, false), None);
+        assert_eq!(warning_pulse_interval(false, true), Some(std::time::Duration::from_millis(33)));
+        assert_eq!(warning_text_color(0.4, false), theme::METER_HIGH);
+        assert_ne!(warning_text_color(0.4, true), theme::METER_HIGH);
     }
 
     /// RUST-REV-013: a picker's list is built once and again only when the

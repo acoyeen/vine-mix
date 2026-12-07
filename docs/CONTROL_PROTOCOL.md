@@ -55,7 +55,11 @@ Commands:
 - `startFresh`: preserve originals, then commit the seven-node voice starter:
   Microphone → High-pass → Denoiser → Expander → Compressor → Listening/Virtual
   outputs. Physical devices remain unassigned and both outputs muted.
-- `shutdown`: explicit engine shutdown, after the response is sent.
+- `shutdown`: explicit engine shutdown, after the response is sent. It is
+  never refused. If an adjustment applied with `persist: false` could not be
+  saved first, the reply still has `ok: true` and adds `saveError` with the
+  reason; the engine tries the save once more as it stops. The desktop does
+  not continue an update after a `saveError`.
 
 A stale revision is rejected. The controller rebases pending id-based edits on a
 fresh snapshot rather than overwriting concurrent changes.
@@ -252,6 +256,15 @@ it preserves full node geometry and socket anchors without changing `collapsed`
 or the saved graph. Show minimap is a separately saved interface preference,
 not an audio configuration field.
 
+Node `direct` (unreleased) is an optional boolean that defaults to false and is
+meaningful on `output` nodes only. When true, the node's listening device is
+opened with exclusive WASAPI instead of shared playback, so the output is absent
+from other programs' captures. Output nodes that resolve to one device share one
+stream: `direct` on any of them applies to all. The engine writes the key only
+when it is true, so a workspace that never uses it is saved exactly as before,
+and an engine without the feature ignores it. A direct output that cannot open
+reports `Busy` or `Error` with its reason and never falls back to shared playback.
+
 Connections:
 
 ```json
@@ -409,8 +422,8 @@ Added on 12 November 2026, for `configure` only:
   ordinary `configure` when the drag ends. Absent or `true` saves, as before.
 - The engine never leaves such a configuration unwritten for long: it writes
   it when the next ordinary `configure` arrives, when the client disconnects,
-  on `shutdown` (a failure there is reported as `settings_write_failed` and
-  the engine keeps running) and when it stops. If the engine process is
+  on `shutdown` (a failure there is reported as `saveError` in the reply and
+  the engine stops all the same) and when it stops. If the engine process is
   killed in the middle of a drag, that drag is lost and the file holds the
   last saved configuration.
 - A 0.5 C++ engine ignores the field and saves every `configure`.

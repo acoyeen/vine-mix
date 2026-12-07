@@ -12,6 +12,9 @@ pub struct InfIdentity {
     strings: HashMap<String, String>,
 }
 
+/// Provider names, model sections and hardware IDs are tens of characters.
+const MAXIMUM_EXPANSION: usize = 64 * 1024;
+
 fn unquote(value: &str) -> String {
     value.trim().trim_matches('"').to_owned()
 }
@@ -79,13 +82,18 @@ impl InfIdentity {
         identity
     }
 
-    /// Replaces `%token%` from `[Strings]`, up to eight levels deep.
+    /// Replaces `%token%` from `[Strings]`, up to eight levels deep. Strings
+    /// that name each other can multiply at every level; a value that grows
+    /// past [`MAXIMUM_EXPANSION`] is no identity and expands to nothing.
     fn expand(&self, value: &str) -> String {
         let mut value = value.to_owned();
         for _ in 0..8 {
             let mut expanded = String::with_capacity(value.len());
             let mut rest = value.as_str();
             while let Some(start) = rest.find('%') {
+                if expanded.len() > MAXIMUM_EXPANSION {
+                    return String::new();
+                }
                 let after = &rest[start + 1..];
                 match after.find('%') {
                     Some(end) if end > 0 => {
@@ -108,6 +116,9 @@ impl InfIdentity {
                 }
             }
             expanded.push_str(rest);
+            if expanded.len() > MAXIMUM_EXPANSION {
+                return String::new();
+            }
             if expanded == value {
                 break;
             }
@@ -168,5 +179,29 @@ pub fn read_inf_text(bytes: &[u8]) -> String {
         [0xfe, 0xff, rest @ ..] => utf16(rest, false),
         [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
         _ => bytes.iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// N-16: strings that reference each other cannot grow a value without
+    /// limit (here 100 bytes × 50³ if nothing stopped it).
+    #[test]
+    fn runaway_string_expansion_is_cut_off() {
+        let mut text = String::from("[Version]\nClass=MEDIA\nProvider=%t3%\n[Strings]\n");
+        text.push_str(&format!("t0=\"{}\"\n", "x".repeat(100)));
+        for level in 1..=3 {
+            text.push_str(&format!("t{level}={}\n", format!("%t{}%", level - 1).repeat(50)));
+        }
+        text.push_str("small=\"%t0%\"\n");
+        let inf = InfIdentity::parse(&text);
+        assert_eq!(inf.expand("%t3%"), "");
+        assert_eq!(inf.value("Version", "Provider"), "");
+        assert!(!inf.identifies(DriverFamily::VBCable));
+        // Ordinary nesting below the limit still expands in full.
+        assert_eq!(inf.expand("%small%"), "x".repeat(100));
+        assert_eq!(inf.expand("%t1%").len(), 5000);
     }
 }

@@ -6,6 +6,7 @@
 
 use serde::Deserialize as _;
 use serde_json::{json, Value};
+use vinemix_ipc::{field, part, snapshot};
 use vinemix_model::config::Configuration;
 use vinemix_model::status::{ApplicationInfo, EngineStatus, Endpoint};
 
@@ -42,10 +43,10 @@ impl SnapshotCache {
     pub fn known(&self) -> Option<Value> {
         let mut known = serde_json::Map::new();
         if let Some((token, _)) = &self.configuration {
-            known.insert("configuration".into(), json!(token));
+            known.insert(part::CONFIGURATION.into(), json!(token));
         }
         if let Some((token, _, _)) = &self.inventory {
-            known.insert("inventory".into(), json!(token));
+            known.insert(part::INVENTORY.into(), json!(token));
         }
         (!known.is_empty()).then_some(Value::Object(known))
     }
@@ -68,6 +69,9 @@ pub struct Response {
     pub ok: bool,
     pub error: String,
     pub error_code: String,
+    /// `shutdown` only: the engine stopped but could not write its latest
+    /// workspace.
+    pub save_error: String,
     pub snapshot: Option<Snapshot>,
 }
 
@@ -95,49 +99,49 @@ pub fn parse_snapshot_cached(value: &Value, cache: &mut SnapshotCache) -> Result
     if !value.is_object() {
         return Err("The engine snapshot has an unsupported shape.".into());
     }
-    let token = |part: &str| value.get("tokens").and_then(|t| t.get(part)).and_then(Value::as_str).map(str::to_owned);
-    let configuration = match value.get("configuration") {
+    let token = |part: &str| value.get(snapshot::TOKENS).and_then(|t| t.get(part)).and_then(Value::as_str).map(str::to_owned);
+    let configuration = match value.get(snapshot::CONFIGURATION) {
         Some(configuration) => {
             let configuration = Configuration::from_json(configuration)
                 .map_err(|e| format!("The engine configuration has an unsupported shape. {}", e.message))?;
-            cache.configuration = token("configuration").map(|token| (token, configuration.clone()));
+            cache.configuration = token(part::CONFIGURATION).map(|token| (token, configuration.clone()));
             configuration
         }
-        None => match (&cache.configuration, token("configuration")) {
+        None => match (&cache.configuration, token(part::CONFIGURATION)) {
             (Some((cached, configuration)), Some(current)) if *cached == current => configuration.clone(),
             _ => return Err("The engine configuration has an unsupported shape.".into()),
         },
     };
-    let (endpoints, applications) = if value.get("endpoints").is_some() || value.get("applications").is_some() || token("inventory").is_none() {
-        let lists: (Vec<Endpoint>, Vec<ApplicationInfo>) = (list(value, "endpoints")?, list(value, "applications")?);
-        cache.inventory = token("inventory").map(|token| (token, lists.0.clone(), lists.1.clone()));
+    let (endpoints, applications) = if value.get(snapshot::ENDPOINTS).is_some() || value.get(snapshot::APPLICATIONS).is_some() || token(part::INVENTORY).is_none() {
+        let lists: (Vec<Endpoint>, Vec<ApplicationInfo>) = (list(value, snapshot::ENDPOINTS)?, list(value, snapshot::APPLICATIONS)?);
+        cache.inventory = token(part::INVENTORY).map(|token| (token, lists.0.clone(), lists.1.clone()));
         lists
     } else {
-        match (&cache.inventory, token("inventory")) {
+        match (&cache.inventory, token(part::INVENTORY)) {
             (Some((cached, endpoints, applications)), Some(current)) if *cached == current => (endpoints.clone(), applications.clone()),
             _ => return Err("The engine left out a device list this application does not have.".into()),
         }
     };
-    let status = match value.get("status") {
+    let status = match value.get(snapshot::STATUS) {
         None | Some(Value::Null) => EngineStatus::default(),
         // Telemetry arrives thirty times a second: read it in place.
         Some(status) => EngineStatus::deserialize(status).map_err(|e| format!("The engine status is unreadable: {e}"))?,
     };
     Ok(Snapshot {
-        settings_state: value.get("settingsState").and_then(Value::as_str).unwrap_or("loaded").to_owned(),
-        backup_path: text(value, "backupPath"),
-        physical_settings_path: text(value, "physicalSettingsPath"),
-        executable_path: text(value, "executablePath"),
-        engine_version: text(value, "engineVersion"),
-        engine_protocol_version: value.get("engineProtocolVersion").and_then(Value::as_i64).unwrap_or(0),
-        engine_pid: value.get("enginePid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+        settings_state: value.get(snapshot::SETTINGS_STATE).and_then(Value::as_str).unwrap_or("loaded").to_owned(),
+        backup_path: text(value, snapshot::BACKUP_PATH),
+        physical_settings_path: text(value, snapshot::PHYSICAL_SETTINGS_PATH),
+        executable_path: text(value, snapshot::EXECUTABLE_PATH),
+        engine_version: text(value, snapshot::ENGINE_VERSION),
+        engine_protocol_version: value.get(snapshot::ENGINE_PROTOCOL_VERSION).and_then(Value::as_i64).unwrap_or(0),
+        engine_pid: value.get(snapshot::ENGINE_PID).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
         applications,
         configuration,
         endpoints,
         status,
-        settings_path: text(value, "settingsPath"),
-        log_path: text(value, "logPath"),
-        warning: text(value, "warning"),
+        settings_path: text(value, snapshot::SETTINGS_PATH),
+        log_path: text(value, snapshot::LOG_PATH),
+        warning: text(value, snapshot::WARNING),
     })
 }
 
@@ -150,20 +154,21 @@ pub fn parse_response_cached(line: &[u8], cache: &mut SnapshotCache) -> Result<R
     if !value.is_object() {
         return Err("The engine returned an empty response.".into());
     }
-    let snapshot = match value.get("snapshot") {
+    let snapshot = match value.get(field::SNAPSHOT) {
         None | Some(Value::Null) => None,
         Some(snapshot) => Some(parse_snapshot_cached(snapshot, cache)?),
     };
     Ok(Response {
-        protocol_version: value.get("protocolVersion").and_then(Value::as_i64).unwrap_or(0),
-        request_id: match value.get("requestId") {
+        protocol_version: value.get(field::PROTOCOL_VERSION).and_then(Value::as_i64).unwrap_or(0),
+        request_id: match value.get(field::REQUEST_ID) {
             Some(Value::String(id)) => id.clone(),
             Some(other) => other.to_string(),
             None => String::new(),
         },
-        ok: value.get("ok").and_then(Value::as_bool).unwrap_or(false),
-        error: text(&value, "error"),
-        error_code: text(&value, "errorCode"),
+        ok: value.get(field::OK).and_then(Value::as_bool).unwrap_or(false),
+        error: text(&value, field::ERROR),
+        error_code: text(&value, field::ERROR_CODE),
+        save_error: text(&value, field::SAVE_ERROR),
         snapshot,
     })
 }
@@ -198,21 +203,21 @@ pub fn request_with(
     interest: Option<&Value>,
     persist: bool,
 ) -> String {
-    let mut message = json!({"protocolVersion": 1, "requestId": request_id, "command": command, "lengthPrefixedResponse": true});
+    let mut message = json!({field::PROTOCOL_VERSION: vinemix_ipc::VERSION, field::REQUEST_ID: request_id, field::COMMAND: command, field::LENGTH_PREFIXED_RESPONSE: true});
     if let Some(known) = known {
-        message["known"] = known;
+        message[field::KNOWN] = known;
     }
     if let Some(interest) = interest {
-        message["interest"] = interest.clone();
+        message[field::INTEREST] = interest.clone();
     }
     if let Some(configuration) = configuration {
-        message["configuration"] = configuration.to_json();
+        message[field::CONFIGURATION] = configuration.to_json();
     }
     if let Some(revision) = expected_revision {
-        message["expectedRevision"] = json!(revision);
+        message[field::EXPECTED_REVISION] = json!(revision);
     }
     if !persist {
-        message["persist"] = json!(false);
+        message[field::PERSIST] = json!(false);
     }
     vinemix_model::json::dump(&message)
 }

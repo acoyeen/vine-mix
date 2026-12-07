@@ -14,6 +14,7 @@ use crate::connection::{Connection, ConnectionError, Expectations};
 use crate::mixer::{MixerState, QuitSaveResult};
 use crate::protocol::{same_saved_configuration, Response, Snapshot};
 use crate::supervisor::Supervisor;
+use vinemix_ipc::command;
 
 /// Results delivered to the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ struct Io {
 impl Io {
     fn new_connection(&self) -> Option<Connection> {
         if let Some(pipe) = &self.private_pipe {
-            return Some(Connection::with_pipe(pipe.clone(), None));
+            return Connection::with_pipe(pipe.clone(), None).ok();
         }
         self.expectations.clone().and_then(|e| Connection::new(e).ok())
     }
@@ -49,6 +50,9 @@ pub struct EngineLink {
     /// Counts wake-ups; waiting threads sleep on the condition variable
     /// instead of polling the stop flag.
     wake: (Mutex<u64>, Condvar),
+    /// A `shutdown` was sent for the update being prepared: the engine has
+    /// stopped, or is stopping, whatever came of the update afterwards.
+    stopped_for_update: AtomicBool,
 }
 
 impl std::fmt::Debug for EngineLink {
@@ -63,6 +67,41 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn usable(snapshot: &Snapshot) -> bool {
     snapshot.is_settings_usable()
+}
+
+/// Whether an update may go on after the engine answered `shutdown`. The
+/// engine stops even when its last save fails and reports that as
+/// `saveError`; the update's workspace checkpoint must not be taken from a
+/// file the engine could not write.
+fn confirm_update_shutdown(response: &Response) -> Result<(), String> {
+    if !response.ok {
+        return Err(format!("The audio engine did not accept a clean shutdown. {}", response.error));
+    }
+    if !response.save_error.is_empty() {
+        return Err(format!(
+            "The audio engine stopped without saving its latest workspace, so the update was not started. {}",
+            response.save_error
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a refused save lost to a newer revision, so that reading the
+/// workspace again and replaying the edits can succeed. Any other refusal
+/// would only be refused again.
+fn lost_to_newer_revision(response: &Response) -> bool {
+    crate::graph::reasons::is_revision_conflict(&response.error_code, &response.error)
+}
+
+/// The status line after an update was abandoned. Once `shutdown` was sent
+/// the audio session was not kept: the engine is coming back.
+fn update_cancelled_status(engine_stopped: bool, pending: bool) -> &'static str {
+    match (engine_stopped, pending) {
+        (true, true) => "Update cancelled · audio engine restarting · your changes are still queued",
+        (true, false) => "Update cancelled · audio engine restarting",
+        (false, true) => "Update cancelled · your changes are still queued",
+        (false, false) => "Update cancelled · audio session kept open",
+    }
 }
 
 impl EngineLink {
@@ -80,6 +119,7 @@ impl EngineLink {
             events: Mutex::new(Vec::new()),
             poller: Mutex::new(None),
             wake: (Mutex::new(0), Condvar::new()),
+            stopped_for_update: AtomicBool::new(false),
         });
         {
             let mut io = lock(&link.io);
@@ -98,6 +138,7 @@ impl EngineLink {
             events: Mutex::new(Vec::new()),
             poller: Mutex::new(None),
             wake: (Mutex::new(0), Condvar::new()),
+            stopped_for_update: AtomicBool::new(false),
         })
     }
 
@@ -197,6 +238,7 @@ impl EngineLink {
     }
 
     fn poll_loop(self: Arc<Self>) {
+        let mut frames = crate::mixer::FrameGate::default();
         while !self.is_stopping() {
             {
                 let state = self.state();
@@ -221,7 +263,10 @@ impl EngineLink {
                     stalled_wait = self.poll_once(&mut io);
                 }
             }
-            (self.repaint)();
+            let drawn = self.state().drawn();
+            if frames.needs_frame(drawn) {
+                (self.repaint)();
+            }
             if stalled_wait {
                 if !self.sleep(Duration::from_secs(1)) {
                     break;
@@ -251,7 +296,7 @@ impl EngineLink {
     /// One poll. Returns true when a stalled engine was just recovered.
     fn poll_once(&self, io: &mut Io) -> bool {
         let result: Result<bool, String> = (|| {
-            let response = self.request(io, "snapshot", None, None, None).map_err(|e| e.message())?;
+            let response = self.request(io, command::SNAPSHOT, None, None, None).map_err(|e| e.message())?;
             let snapshot = match (response.ok, response.snapshot) {
                 (true, Some(snapshot)) => snapshot,
                 _ => {
@@ -291,7 +336,7 @@ impl EngineLink {
                     connection.set_persist(batch.persist);
                 }
                 let configured =
-                    self.request(io, "configure", Some(&batch.configuration), Some(snapshot.configuration.revision), None).map_err(|e| e.message())?;
+                    self.request(io, command::CONFIGURE, Some(&batch.configuration), Some(snapshot.configuration.revision), None).map_err(|e| e.message())?;
                 self.state().handle_configure_response(&batch, &snapshot, configured)?;
             }
             Ok(false)
@@ -355,7 +400,7 @@ impl EngineLink {
             if link.state().is_restarting_engine() {
                 return;
             }
-            match link.request(&mut io, "retry", None, None, None) {
+            match link.request(&mut io, command::RETRY, None, None, None) {
                 Ok(response) if response.ok => {
                     if let Some(snapshot) = response.snapshot {
                         let _ = link.state().accept(snapshot, false);
@@ -381,7 +426,7 @@ impl EngineLink {
         self.spawn("VineMix recovery", move |link| {
             let mut io = lock(&link.io);
             let result: Result<(), String> = (|| {
-                if matches!(command, "restoreBackup" | "startFresh") {
+                if matches!(command, command::RESTORE_BACKUP | command::START_FRESH) {
                     if let Some(configuration) = link.state().recovery_preservation() {
                         let settings = crate::paths::settings();
                         let preserved = std::path::PathBuf::from(format!(
@@ -544,7 +589,7 @@ impl EngineLink {
     }
 
     fn read_snapshot(&self, io: &mut Io, deadline: Option<Instant>) -> Result<Snapshot, String> {
-        let response = self.request(io, "snapshot", None, None, deadline).map_err(|e| e.message())?;
+        let response = self.request(io, command::SNAPSHOT, None, None, deadline).map_err(|e| e.message())?;
         match (response.ok, response.snapshot) {
             (true, Some(snapshot)) => Ok(snapshot),
             _ => Err(if response.error.is_empty() { "The engine did not return its saved settings.".into() } else { response.error }),
@@ -582,7 +627,7 @@ impl EngineLink {
             drop(state);
             *unconfirmed = Some(batch.clone());
             let saved = self
-                .request(io, "configure", Some(&batch.configuration), Some(snapshot.configuration.revision), Some(deadline))
+                .request(io, command::CONFIGURE, Some(&batch.configuration), Some(snapshot.configuration.revision), Some(deadline))
                 .map_err(|e| e.message())?;
             if saved.ok {
                 if let Some(saved_snapshot) = saved.snapshot {
@@ -626,16 +671,15 @@ impl EngineLink {
             state.save_status = "Changes not saved · quit paused".into();
             QuitSaveResult { saved: false, error: detail, pending_changes: state.pending_edit_count() }
         };
-        if let Err(error) = self.state().ensure_ui_preferences_saved() {
+        if let Err(error) = self.ensure_ui_preferences_saved() {
             return Ok(fail(self, error));
         }
         let mut io = lock(&self.io);
+        if let Err(error) = self.ensure_ui_preferences_saved() {
+            return Ok(fail(self, error));
+        }
         {
             let mut state = self.state();
-            if let Err(error) = state.ensure_ui_preferences_saved() {
-                drop(state);
-                return Ok(fail(self, error));
-            }
             state.remember_quit_recovery(None);
             if state.pending_edit_count() == 0 {
                 return Ok(QuitSaveResult { saved: true, error: String::new(), pending_changes: 0 });
@@ -667,20 +711,21 @@ impl EngineLink {
         };
         let result: Result<(), String> = (|| {
             for attempt in 0..3 {
-                let current = read(self.request(&mut io, "snapshot", None, None, Some(deadline)).map_err(|e| self.quit_error(&e))?)?;
+                let current = read(self.request(&mut io, command::SNAPSHOT, None, None, Some(deadline)).map_err(|e| self.quit_error(&e))?)?;
                 let mut state = self.state();
                 let configuration = current.configuration.clone();
                 state.reconcile_unconfirmed_quit(&configuration);
                 if state.pending_edit_count() == 0 {
                     state.accept(current, true)?;
-                    state.ensure_ui_preferences_saved()?;
+                    drop(state);
+                    self.ensure_ui_preferences_saved()?;
                     return Ok(());
                 }
                 let batch = state.prepare_restart_configuration(&configuration)?;
                 state.remember_quit_recovery(Some(batch.configuration.clone()));
                 state.set_unconfirmed_quit_batch(Some(batch.clone()));
                 drop(state);
-                let saved = match self.request(&mut io, "configure", Some(&batch.configuration), Some(configuration.revision), Some(deadline)) {
+                let saved = match self.request(&mut io, command::CONFIGURE, Some(&batch.configuration), Some(configuration.revision), Some(deadline)) {
                     Ok(saved) => saved,
                     // Read back a committed-but-unconfirmed append before replaying it.
                     Err(_) if attempt < 2 && Instant::now() < deadline && !self.is_stopping() => continue,
@@ -688,8 +733,7 @@ impl EngineLink {
                 };
                 if !saved.ok {
                     self.state().set_unconfirmed_quit_batch(None);
-                    let lower = saved.error.to_lowercase();
-                    if lower.contains("revision") || lower.contains("stale") {
+                    if lost_to_newer_revision(&saved) {
                         continue;
                     }
                     return Err(if saved.error.is_empty() { "The audio engine could not save your changes.".into() } else { saved.error });
@@ -702,7 +746,8 @@ impl EngineLink {
                 state.acknowledge_pending(&batch, None)?;
                 state.set_unconfirmed_quit_batch(None);
                 state.accept(confirmed, true)?;
-                state.ensure_ui_preferences_saved()?;
+                drop(state);
+                self.ensure_ui_preferences_saved()?;
                 return Ok(());
             }
             Err("The saved workspace kept changing. Your queued edits have been retained.".into())
@@ -738,7 +783,7 @@ impl EngineLink {
         if let Some(connection) = io.connection.as_mut() {
             let never = AtomicBool::new(false);
             connection.set_request_timeout(Duration::from_secs(4));
-            let _ = connection.request("shutdown", None, None, &never);
+            let _ = connection.request(command::SHUTDOWN, None, None, &never);
         }
         if let Some(supervisor) = io.supervisor.as_mut() {
             supervisor.stop_for_quit();
@@ -765,6 +810,7 @@ impl EngineLink {
             }
             state.set_preparing_update(true);
         }
+        self.stopped_for_update.store(false, Ordering::Release);
         let result = self.prepare_for_update_inner();
         if result.is_err() {
             self.resume_after_update_preparation();
@@ -773,7 +819,7 @@ impl EngineLink {
     }
 
     fn prepare_for_update_inner(self: &Arc<Self>) -> Result<Snapshot, String> {
-        self.state().ensure_ui_preferences_saved()?;
+        self.ensure_ui_preferences_saved()?;
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut io = lock(&self.io);
         io.supervisor.as_ref().ok_or("The audio engine cannot be restarted right now.")?.validate_restart_target()?;
@@ -785,8 +831,8 @@ impl EngineLink {
                 if response.error.is_empty() { "The audio engine did not confirm its saved workspace.".to_owned() } else { response.error.clone() }
             })?;
             if snapshot.configuration.version != 2
-                || snapshot.engine_protocol_version > 1
-                || (!preview && (snapshot.engine_protocol_version != 1 || snapshot.engine_version != release || snapshot.engine_pid == 0))
+                || snapshot.engine_protocol_version > vinemix_ipc::VERSION
+                || (!preview && (snapshot.engine_protocol_version != vinemix_ipc::VERSION || snapshot.engine_version != release || snapshot.engine_pid == 0))
             {
                 return Err("The audio engine returned an incompatible workspace. Finish recovery or reopen the matching VineMix build before updating.".into());
             }
@@ -794,7 +840,7 @@ impl EngineLink {
         };
         let preview = self.state().is_preview();
         for attempt in 0..3 {
-            let current = read(self.request(&mut io, "snapshot", None, None, Some(deadline)).map_err(|e| e.message())?, preview)?;
+            let current = read(self.request(&mut io, command::SNAPSHOT, None, None, Some(deadline)).map_err(|e| e.message())?, preview)?;
             if !usable(&current) {
                 return Err("Finish workspace recovery before updating. Your current session has been kept open.".into());
             }
@@ -804,22 +850,22 @@ impl EngineLink {
                 state.acknowledge_pending(&batch, None)?;
                 if state.pending_edit_count() == 0 {
                     state.accept(current.clone(), true)?;
-                    state.ensure_ui_preferences_saved()?;
+                    drop(state);
+                    self.ensure_ui_preferences_saved()?;
                     return Ok(current);
                 }
             }
             let batch = state.prepare_restart_configuration(&current.configuration)?;
             state.set_unconfirmed_update_batch(Some(batch.clone()));
             drop(state);
-            let saved = match self.request(&mut io, "configure", Some(&batch.configuration), Some(current.configuration.revision), Some(deadline)) {
+            let saved = match self.request(&mut io, command::CONFIGURE, Some(&batch.configuration), Some(current.configuration.revision), Some(deadline)) {
                 Ok(saved) => saved,
                 Err(_) if attempt < 2 && !self.is_stopping() => continue,
                 Err(error) => return Err(error.message()),
             };
             if !saved.ok {
                 self.state().set_unconfirmed_update_batch(None);
-                let lower = saved.error.to_lowercase();
-                if lower.contains("revision") || lower.contains("stale") {
+                if lost_to_newer_revision(&saved) {
                     continue;
                 }
                 return Err(format!("The update was not started because your changes could not be saved. {}", saved.error));
@@ -832,7 +878,8 @@ impl EngineLink {
             state.acknowledge_pending(&batch, None)?;
             state.set_unconfirmed_update_batch(None);
             state.accept(confirmed.clone(), true)?;
-            state.ensure_ui_preferences_saved()?;
+            drop(state);
+            self.ensure_ui_preferences_saved()?;
             return Ok(confirmed);
         }
         Err("The workspace changed repeatedly while saving. Your edits have been retained; try the update again.".into())
@@ -851,13 +898,19 @@ impl EngineLink {
         }
         let mut state = self.state();
         state.set_preparing_update(false);
-        state.connection_status = if state.pending_edit_count() > 0 {
-            "Update cancelled · your changes are still queued".into()
-        } else {
-            "Update cancelled · audio session kept open".into()
-        };
+        let stopped = self.stopped_for_update.load(Ordering::Acquire);
+        state.connection_status = update_cancelled_status(stopped, state.pending_edit_count() > 0).into();
         drop(state);
         (self.repaint)();
+    }
+
+    /// Writes pending desktop preferences without holding the state lock
+    /// while storage answers: the window keeps drawing and editing through a
+    /// slow disk. The ticket is taken under the lock and waited on outside it.
+    fn ensure_ui_preferences_saved(&self) -> Result<(), String> {
+        let ticket = self.state().begin_ui_preferences_flush();
+        let written = ticket.is_none_or(|ticket| ticket.wait(MixerState::PREFERENCES_FLUSH));
+        self.state().finish_ui_preferences_flush(written)
     }
 
     /// Stops the saved engine for the update handoff (`ShutdownForUpdateAsync`).
@@ -866,10 +919,10 @@ impl EngineLink {
             return Err("Save the workspace before stopping audio for an update.".into());
         }
         let result = (|| -> Result<(), String> {
-            self.state().ensure_ui_preferences_saved()?;
+            self.ensure_ui_preferences_saved()?;
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut io = lock(&self.io);
-            let latest = self.request(&mut io, "snapshot", None, None, Some(deadline)).map_err(|e| e.message())?;
+            let latest = self.request(&mut io, command::SNAPSHOT, None, None, Some(deadline)).map_err(|e| e.message())?;
             let unchanged = latest.ok
                 && latest.snapshot.as_ref().is_some_and(|s| {
                     usable(s)
@@ -881,12 +934,12 @@ impl EngineLink {
             if !unchanged {
                 return Err("The workspace or audio engine changed during update preparation. Try again after it has saved.".into());
             }
-            self.state().ensure_ui_preferences_saved()?;
+            self.ensure_ui_preferences_saved()?;
             self.state().connection_status = "Stopping audio for the update…".into();
-            let response = self.request(&mut io, "shutdown", None, None, Some(deadline)).map_err(|e| e.message())?;
-            if !response.ok {
-                return Err(format!("The audio engine did not accept a clean shutdown. {}", response.error));
-            }
+            // From here the engine may stop even if the reply is lost.
+            self.stopped_for_update.store(true, Ordering::Release);
+            let response = self.request(&mut io, command::SHUTDOWN, None, None, Some(deadline)).map_err(|e| e.message())?;
+            confirm_update_shutdown(&response)?;
             if !self.state().is_preview() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 io.supervisor.as_ref().ok_or("The audio engine is unavailable.")?.wait_for_update_exit(prepared.engine_pid, remaining)?;
@@ -905,18 +958,26 @@ impl EngineLink {
         if self.state().is_preview() {
             return true;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
         self.state().set_preparing_update(true);
+        let stopped = self.stop_candidate_engine();
+        if stopped {
+            self.set_stopping();
+        } else {
+            // The engine was not stopped: polling goes on, so the window
+            // keeps showing what the engine is really doing.
+            self.state().set_preparing_update(false);
+        }
+        stopped
+    }
+
+    fn stop_candidate_engine(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut io = lock(&self.io);
-        let Ok(response) = self.request(&mut io, "shutdown", None, None, Some(deadline)) else { return false };
+        let Ok(response) = self.request(&mut io, command::SHUTDOWN, None, None, Some(deadline)) else { return false };
         let pid = self.state().snapshot().map(|s| s.engine_pid);
         let (true, Some(pid)) = (response.ok, pid) else { return false };
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if io.supervisor.as_ref().is_none_or(|s| s.wait_for_update_exit(pid, remaining).is_err()) {
-            return false;
-        }
-        self.set_stopping();
-        true
+        io.supervisor.as_ref().is_some_and(|s| s.wait_for_update_exit(pid, remaining).is_ok())
     }
 }
 
@@ -924,8 +985,87 @@ impl EngineLink {
 mod wait_tests {
     use super::*;
 
+    /// AUD-14: the engine stops for a shutdown even when its last save
+    /// fails; an update must not go on from that.
+    #[test]
+    fn an_update_stops_when_the_engine_could_not_save_at_shutdown() {
+        let reply = |line: &str| crate::protocol::parse_response(line.as_bytes()).unwrap();
+        assert!(confirm_update_shutdown(&reply(r#"{"ok":true,"message":"Audio engine stopped."}"#)).is_ok());
+        let unsaved = confirm_update_shutdown(&reply(r#"{"ok":true,"saveError":"Settings could not be written completely."}"#)).unwrap_err();
+        assert!(unsaved.contains("update was not started") && unsaved.contains("Settings could not be written completely."), "{unsaved}");
+        let refused = confirm_update_shutdown(&reply(r#"{"ok":false,"error":"Busy."}"#)).unwrap_err();
+        assert!(refused.contains("Busy."), "{refused}");
+    }
+
     fn link() -> Arc<EngineLink> {
         EngineLink::preview(MixerState::new(true), Box::new(|| {}))
+    }
+
+    /// N-34: a save is read back and replayed only for the engine's revision
+    /// conflict, not for any refusal that mentions a revision or staleness.
+    #[test]
+    fn only_a_revision_conflict_is_replayed() {
+        let reply = |line: &str| crate::protocol::parse_response(line.as_bytes()).unwrap();
+        let conflict = "Configuration revision conflict. Refresh and retry your change.";
+        assert!(lost_to_newer_revision(&reply(&format!(r#"{{"ok":false,"errorCode":"revision_conflict","error":"{conflict}"}}"#))));
+        assert!(lost_to_newer_revision(&reply(&format!(r#"{{"ok":false,"error":"{conflict}"}}"#))), "an engine that sends no code");
+        assert!(!lost_to_newer_revision(&reply(r#"{"ok":false,"error":"Configuration revision must be a nonnegative whole number."}"#)));
+        assert!(!lost_to_newer_revision(&reply(r#"{"ok":false,"errorCode":"settings_write_failed","error":"The stale settings file could not be replaced."}"#)));
+    }
+
+    /// N-34: a candidate engine that could not be stopped leaves the link
+    /// polling, not held in update preparation for good.
+    #[test]
+    fn a_failed_candidate_stop_does_not_leave_the_link_preparing_an_update() {
+        // Not a preview, and no engine to answer the shutdown.
+        let link = EngineLink::preview(MixerState::new(false), Box::new(|| {}));
+        assert!(!link.stop_update_health());
+        assert!(!link.state().is_preparing_update());
+        assert!(!link.is_stopping());
+    }
+
+    /// AUD-24: once `shutdown` was sent for an update, abandoning the update
+    /// must not claim the audio session was kept open.
+    #[test]
+    fn an_update_abandoned_after_shutdown_says_the_engine_is_restarting() {
+        let link = link();
+        link.state().set_preparing_update(true);
+        link.resume_after_update_preparation();
+        assert_eq!(link.state().connection_status, "Update cancelled · audio session kept open");
+
+        link.state().set_preparing_update(true);
+        link.stopped_for_update.store(true, Ordering::Release);
+        // Both the failed step and `session::install` resume: the same answer twice.
+        for _ in 0..2 {
+            link.resume_after_update_preparation();
+            let status = link.state().connection_status.clone();
+            assert!(status.contains("audio engine restarting") && !status.contains("kept open"), "{status}");
+        }
+        assert!(!link.state().is_preparing_update());
+        assert!(update_cancelled_status(true, true).contains("restarting") && update_cancelled_status(true, true).contains("still queued"));
+    }
+
+    /// AUD-06: a save boundary waits for slow storage without the state
+    /// lock, so the window can still read and change the state meanwhile.
+    #[test]
+    fn a_slow_preferences_write_does_not_hold_the_state_lock() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let state = MixerState::with_preferences_sink(Box::new(move |_| {
+            let _ = gate.recv_timeout(Duration::from_secs(20));
+            Ok(())
+        }));
+        let link = EngineLink::preview(state, Box::new(|| {}));
+        link.state().set_show_minimap(false);
+        let waiting = Arc::clone(&link);
+        let flush = std::thread::spawn(move || waiting.ensure_ui_preferences_saved());
+        // Long enough for the flush to be inside its wait on the blocked sink.
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        assert!(link.state().has_pending_ui_preferences());
+        assert!(started.elapsed() < Duration::from_secs(1), "the state lock was held for {:?}", started.elapsed());
+        release.send(()).unwrap();
+        flush.join().unwrap().unwrap();
+        assert!(!link.state().has_pending_ui_preferences());
     }
 
     #[test]

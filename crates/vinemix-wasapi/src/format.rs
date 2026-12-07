@@ -52,6 +52,9 @@ pub struct SampleFormat {
     pub block_align: u16,
     pub channel_mask: u32,
     pub floating: bool,
+    /// Unused low bits of a PCM container (24 valid bits in 32, say). Zero
+    /// for every full-width format.
+    padding_bits: u16,
     left: [f32; 64],
     right: [f32; 64],
 }
@@ -61,11 +64,15 @@ impl SampleFormat {
     pub fn new(wave: &WaveDescription) -> Option<Self> {
         let mut tag = wave.format_tag;
         let mut channel_mask = 0;
+        let mut valid_bits = wave.bits_per_sample;
         if tag == WAVE_FORMAT_EXTENSIBLE {
             if wave.cb_size < EXTENSIBLE_EXTRA {
                 return None;
             }
             channel_mask = wave.channel_mask;
+            if (8..wave.bits_per_sample).contains(&wave.valid_bits_per_sample) {
+                valid_bits = wave.valid_bits_per_sample;
+            }
             tag = match wave.sub_format {
                 Some(1) => WAVE_FORMAT_PCM,
                 Some(3) => WAVE_FORMAT_IEEE_FLOAT,
@@ -96,6 +103,7 @@ impl SampleFormat {
             block_align: wave.block_align,
             channel_mask,
             floating,
+            padding_bits: if floating { 0 } else { wave.bits_per_sample - valid_bits },
             left: [0.0; 64],
             right: [0.0; 64],
         };
@@ -201,6 +209,16 @@ impl SampleFormat {
             }
             return;
         }
+        if self.padding_bits != 0 {
+            // Round to the valid width, then left-justify: the unused low
+            // bits of the container stay zero.
+            let valid = u32::from(self.bytes) * 8 - u32::from(self.padding_bits);
+            let full = (1i64 << (valid - 1)) as f64;
+            let sample = ((f64::from(value) * full).round() as i64).clamp(-(1i64 << (valid - 1)), (1i64 << (valid - 1)) - 1);
+            let bits = (sample << self.padding_bits) as u32;
+            destination[..usize::from(self.bytes)].copy_from_slice(&bits.to_le_bytes()[..usize::from(self.bytes)]);
+            return;
+        }
         match self.bytes {
             1 => destination[0] = ((value * 128.0 + 128.0).round() as i64).clamp(0, 255) as u8,
             2 => {
@@ -297,6 +315,39 @@ mod tests {
                 assert!((a.left - b.left).abs() <= tolerance && (a.right - b.right).abs() <= tolerance, "{bits}");
             }
         }
+    }
+
+    /// A 24-bit device that takes its samples in 32-bit containers, as many
+    /// USB interfaces do in exclusive mode.
+    #[test]
+    fn padded_pcm_is_left_justified_with_zero_low_bits() {
+        let wave = WaveDescription {
+            format_tag: WAVE_FORMAT_EXTENSIBLE,
+            channels: 2,
+            samples_per_sec: 48_000,
+            block_align: 8,
+            bits_per_sample: 32,
+            cb_size: EXTENSIBLE_EXTRA,
+            valid_bits_per_sample: 24,
+            channel_mask: SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT,
+            sub_format: Some(1),
+        };
+        let format = SampleFormat::new(&wave).unwrap();
+        let frames = [Frame::new(0.5, -0.25), Frame::new(-1.0, 1.0)];
+        let mut bytes = vec![0u8; 16];
+        format.encode(&frames, &mut bytes);
+        let values: Vec<i32> = bytes.chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(values, vec![0x4000_0000, -0x2000_0000, i32::MIN, 0x7FFF_FF00]);
+        assert!(values.iter().all(|v| v & 0xFF == 0), "the padding byte stays zero");
+        let mut back = [Frame::SILENT; 2];
+        format.decode(Some(&bytes), &mut back, -1, false);
+        assert!((back[0].left - 0.5).abs() < 1e-6 && (back[0].right + 0.25).abs() < 1e-6);
+        // Full-width formats are written exactly as before.
+        let mut full = wave;
+        full.valid_bits_per_sample = 32;
+        let mut plain = vec![0u8; 8];
+        SampleFormat::new(&full).unwrap().encode(&[Frame::new(1.0, 0.0)], &mut plain);
+        assert_eq!(i32::from_le_bytes(plain[..4].try_into().unwrap()), i32::MAX);
     }
 
     #[test]

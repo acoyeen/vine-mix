@@ -169,10 +169,15 @@ unsafe extern "system" fn notify(
 
 struct AsyncRequest {
     handle: Option<Handle>,
-    sender: Box<std::sync::mpsc::Sender<Notification>>,
+    sender: Option<Box<std::sync::mpsc::Sender<Notification>>>,
     notifications: Receiver<Notification>,
     buffer: Vec<u8>,
+    closing_wait: Duration,
 }
+
+/// How long a dropped request waits for WinHTTP to confirm its handle has
+/// closed. It normally arrives at once.
+const CLOSING_WAIT: Duration = Duration::from_secs(10);
 
 impl AsyncRequest {
     fn new(handle: Handle) -> Result<Self, Failure> {
@@ -190,7 +195,12 @@ impl AsyncRequest {
                 return Err(connection_error(&windows::core::Error::from_thread()));
             }
         }
-        Ok(Self { handle: Some(handle), sender, notifications, buffer: vec![0; 65536] })
+        Ok(Self { handle: Some(handle), sender: Some(sender), notifications, buffer: vec![0; 65536], closing_wait: CLOSING_WAIT })
+    }
+
+    /// What WinHTTP hands back to `notify`: the address of the boxed sender.
+    fn context(&self) -> usize {
+        self.sender.as_deref().map_or(0, |sender| std::ptr::from_ref(sender) as usize)
     }
 
     fn wait(&self, expected: u32, cancelled: &AtomicBool, deadline: Instant) -> Result<u32, Failure> {
@@ -212,8 +222,24 @@ impl Drop for AsyncRequest {
         drop(self.handle.take());
         // Closing cancels any pending operation. WinHTTP may still be using
         // the read buffer or callback context until this last notification.
-        while let Ok((status, _)) = self.notifications.recv() {
-            if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING { break; }
+        if !closing_seen(&self.notifications, self.closing_wait) {
+            // It never came, so WinHTTP may still call back or write. Its
+            // context and buffer are given up rather than freed under it,
+            // and the thread goes on instead of waiting for good.
+            std::mem::forget(self.sender.take());
+            std::mem::forget(std::mem::take(&mut self.buffer));
+        }
+    }
+}
+
+/// Waits up to `wait` for the notification that ends a request's callbacks.
+fn closing_seen(notifications: &Receiver<Notification>, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match notifications.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((status, _)) if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING => return true,
+            Ok(_) => {}
+            Err(_) => return false,
         }
     }
 }
@@ -343,7 +369,7 @@ fn run(target: &Target, asset: bool, deadline: Instant, cancelled: &AtomicBool, 
     let headers = wide(&headers);
     let raw = request.0;
     let mut request = AsyncRequest::new(request)?;
-    let context = std::ptr::from_ref(&*request.sender) as usize;
+    let context = request.context();
     if cancelled.load(Ordering::Acquire) { return Err(Failure::Cancelled); }
     // SAFETY: only this worker uses the handle. Headers and callback context
     // outlive the pending send, including cancellation on the error path.
@@ -474,6 +500,28 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
+
+    /// N-01: a request whose closing notification never comes no longer
+    /// holds its thread for good, and what WinHTTP may still use is kept.
+    #[test]
+    fn a_missing_closing_notification_does_not_hold_the_thread() {
+        let (sender, notifications) = mpsc::channel::<Notification>();
+        assert!(!closing_seen(&notifications, Duration::from_millis(30)));
+        sender.send((WINHTTP_CALLBACK_STATUS_READ_COMPLETE, 5)).unwrap();
+        sender.send((WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, 0)).unwrap();
+        assert!(closing_seen(&notifications, Duration::from_secs(5)), "earlier notifications are passed over");
+
+        let sender = Box::new(sender);
+        let context = std::ptr::from_ref(&*sender) as usize;
+        let request = AsyncRequest { handle: None, sender: Some(sender), notifications, buffer: vec![0; 16], closing_wait: Duration::from_millis(30) };
+        assert_eq!(request.context(), context);
+        let started = Instant::now();
+        drop(request);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // A late callback still finds its context; its message goes nowhere.
+        // SAFETY: the context was kept alive because the notification never came.
+        unsafe { notify(std::ptr::null_mut(), context, WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, std::ptr::null_mut(), 0) };
+    }
 
     #[test]
     fn url_policy() {

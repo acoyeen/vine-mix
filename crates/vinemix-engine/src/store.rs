@@ -272,6 +272,18 @@ impl ConfigurationStore {
     /// for a configuration that passed full validation and cannot have been
     /// modified since.
     pub fn save_validated(&mut self, configuration: vinemix_model::validate::Validated<'_>) -> Result<(), StoreError> {
+        let pending = self.prepare_save(configuration)?;
+        pending.write()?;
+        self.finish_save();
+        Ok(())
+    }
+
+    /// The first half of [`save_validated`](Self::save_validated): every
+    /// check and the serialisation, touching no file. The engine does this
+    /// under its state lock, [writes](PendingSave::write) with the lock
+    /// released, then calls [`finish_save`](Self::finish_save). Nothing else
+    /// may change the store in between.
+    pub fn prepare_save(&mut self, configuration: vinemix_model::validate::Validated<'_>) -> Result<PendingSave, StoreError> {
         let configuration = configuration.configuration();
         if !self.inspected {
             let _ = self.load();
@@ -286,7 +298,29 @@ impl ConfigurationStore {
                 "Settings are too large to save. Shorten saved application or device details.",
             ));
         }
-        // Only persistence failures below are retryable.
+        Ok(PendingSave { path: self.path.clone(), text, primary_valid: self.primary_valid, legacy_source: self.legacy_source.clone() })
+    }
+
+    /// Records that a [`PendingSave`] from this store was written.
+    pub fn finish_save(&mut self) {
+        self.primary_valid = true;
+        self.load_state = LoadState::Loaded;
+        self.legacy_source = None;
+    }
+}
+
+/// A validated, serialised commit that has not reached the disk yet.
+#[derive(Debug)]
+pub struct PendingSave {
+    path: PathBuf,
+    text: String,
+    primary_valid: bool,
+    legacy_source: Option<PathBuf>,
+}
+
+impl PendingSave {
+    /// Durably commits the settings file. Every failure is retryable.
+    pub fn write(&self) -> Result<(), StoreError> {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| StoreError::write(e.to_string()))?;
         }
@@ -304,7 +338,7 @@ impl ConfigurationStore {
         }
         let temporary = suffixed(&self.path, ".new");
         let backup = suffixed(&self.path, ".bak");
-        if write_file_durable(&temporary, text.as_bytes()).is_err() {
+        if write_file_durable(&temporary, self.text.as_bytes()).is_err() {
             return Err(StoreError::write("Settings could not be written completely."));
         }
         if self.path.exists() {
@@ -321,9 +355,6 @@ impl ConfigurationStore {
         } else if !move_write_through(&temporary, &self.path) {
             return Err(StoreError::write("Cannot commit the settings file."));
         }
-        self.primary_valid = true;
-        self.load_state = LoadState::Loaded;
-        self.legacy_source = None;
         Ok(())
     }
 }

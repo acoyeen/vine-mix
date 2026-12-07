@@ -9,7 +9,10 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_DevNode_Status, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
     SetupGetInfDriverStoreLocationW, CM_DEVNODE_STATUS_FLAGS, CM_PROB, CR_SUCCESS, DIGCF_ALLCLASSES, SPDRP_DRIVER, SPDRP_HARDWAREID, SP_DEVINFO_DATA,
 };
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, HANDLE,
+    WIN32_ERROR,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::Storage::FileSystem::{CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
@@ -38,15 +41,17 @@ fn property(set: windows::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO,
     let mut required = 0u32;
     // SAFETY: size query.
     let first = unsafe { SetupDiGetDeviceRegistryPropertyW(set, data, windows::Win32::Devices::DeviceAndDriverInstallation::SETUP_DI_REGISTRY_PROPERTY(key), None, None, Some(&mut required)) };
-    // SAFETY: plain query.
-    let error = unsafe { GetLastError() };
+    // The reason comes from the returned error: the thread's last-error
+    // value can have been replaced by the time it is looked at.
+    let failed_with = |code: WIN32_ERROR| first.as_ref().is_err_and(|error| error.code() == code.to_hresult());
     if first.is_ok() || required == 0 {
-        if error != ERROR_INVALID_DATA {
+        // Only "no such property" is an ordinary empty answer.
+        if !failed_with(ERROR_INVALID_DATA) {
             *succeeded = false;
         }
         return String::new();
     }
-    if error != ERROR_INSUFFICIENT_BUFFER || required > 1024 * 1024 {
+    if !failed_with(ERROR_INSUFFICIENT_BUFFER) || required > 1024 * 1024 {
         *succeeded = false;
         return String::new();
     }
@@ -83,9 +88,8 @@ pub fn read_devices() -> Evidence<DeviceEvidence> {
     for index in 0u32.. {
         let mut data = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
         // SAFETY: valid set and structure.
-        if unsafe { SetupDiEnumDeviceInfo(set, index, &mut data) }.is_err() {
-            // SAFETY: plain query.
-            if unsafe { GetLastError() } != ERROR_NO_MORE_ITEMS {
+        if let Err(error) = unsafe { SetupDiEnumDeviceInfo(set, index, &mut data) } {
+            if error.code() != ERROR_NO_MORE_ITEMS.to_hresult() {
                 succeeded = false;
             }
             break;
@@ -119,13 +123,32 @@ pub fn read_devices() -> Evidence<DeviceEvidence> {
     Evidence { items, succeeded }
 }
 
+/// Far above any real INF (the largest display-driver packages are a few
+/// megabytes); a larger file is unread evidence, not a reason to load it.
+const MAXIMUM_INF_BYTES: u64 = 32 * 1024 * 1024;
+
+fn read_capped(path: &Path, maximum: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(maximum + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= maximum).then_some(bytes)
+}
+
 /// Published `oem*.inf` packages that declare a supported hardware ID.
 pub fn read_packages() -> Evidence<PackageEvidence> {
+    // Asked of Windows itself: `SystemRoot` and `windir` are whatever the
+    // caller's environment says, and a guess could read an empty folder as
+    // "no driver installed".
+    let Some(windows) = known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows).filter(|path| !path.is_empty()) else {
+        return Evidence { items: Vec::new(), succeeded: false };
+    };
+    read_packages_in(&Path::new(&windows).join("INF"), MAXIMUM_INF_BYTES)
+}
+
+fn read_packages_in(directory: &Path, maximum: u64) -> Evidence<PackageEvidence> {
     let mut items = Vec::new();
     let mut succeeded = true;
-    let windows = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-    let directory = windows.join("INF");
-    let Ok(entries) = std::fs::read_dir(&directory) else { return Evidence { items, succeeded: false } };
+    let Ok(entries) = std::fs::read_dir(directory) else { return Evidence { items, succeeded: false } };
     for entry in entries {
         let Ok(entry) = entry else {
             succeeded = false;
@@ -136,7 +159,7 @@ pub fn read_packages() -> Evidence<PackageEvidence> {
             continue;
         }
         let path = entry.path();
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = read_capped(&path, maximum) else {
             succeeded = false;
             continue;
         };
@@ -155,16 +178,19 @@ pub fn read_packages() -> Evidence<PackageEvidence> {
     Evidence { items, succeeded }
 }
 
+/// The file or one of its folders is not there, as opposed to unreadable.
+fn is_missing(error: &windows::core::Error) -> bool {
+    [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND].iter().any(|code| error.code() == code.to_hresult())
+}
+
 fn resolve_existing(path: &str) -> (Option<String>, bool) {
     let name = wide(path);
     // SAFETY: valid path; attribute-only open.
     let handle = unsafe { CreateFileW(PCWSTR(name.as_ptr()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None) };
-    let Ok(handle) = handle else {
-        // SAFETY: plain query.
-        let error = unsafe { GetLastError() }.0;
-        return (None, error == 2 || error == 3);
+    let handle = match handle {
+        Ok(handle) => Handle(handle),
+        Err(error) => return (None, is_missing(&error)),
     };
-    let handle = Handle(handle);
     let mut buffer = vec![0u16; 32768];
     // SAFETY: valid handle and buffer.
     let length = unsafe { GetFinalPathNameByHandleW(handle.0, &mut buffer, FILE_NAME_NORMALIZED) } as usize;
@@ -176,7 +202,7 @@ fn resolve_existing(path: &str) -> (Option<String>, bool) {
 
 /// Resolves existing link components; a new folder may have a missing suffix.
 pub fn resolve_destination(path: &str) -> Option<String> {
-    let mut current = std::path::absolute(path).ok()?.to_string_lossy().trim_end_matches('\\').to_owned();
+    let mut current = policy::trim_trailing_separator(&std::path::absolute(path).ok()?.to_string_lossy()).to_owned();
     let mut suffix: Vec<String> = Vec::new();
     loop {
         let (resolved, missing) = resolve_existing(&current);
@@ -212,23 +238,24 @@ fn known_folder(id: &windows::core::GUID) -> Option<String> {
 fn is_safe_destination(directory: Option<&str>) -> bool {
     use windows::Win32::UI::Shell::{FOLDERID_Documents, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_System, FOLDERID_Windows};
     let Some(directory) = directory else { return false };
-    let trim = |p: &str| if p.len() > 3 { p.trim_end_matches('\\').to_owned() } else { p.to_owned() };
-    let local = known_folder(&FOLDERID_LocalAppData).unwrap_or_default();
-    for name in ["AudioMixer", "VineMix"] {
-        match resolve_destination(&Path::new(&local).join(name).to_string_lossy()) {
-            Some(data) if !policy::is_same_or_within(directory, &data) => {}
-            _ => return false,
-        }
-    }
-    for folder in [&FOLDERID_Profile, &FOLDERID_LocalAppData, &FOLDERID_Documents, &FOLDERID_Windows, &FOLDERID_System] {
-        let Some(path) = known_folder(folder).filter(|p| !p.is_empty()) else { continue };
-        match resolve_destination(&path) {
-            Some(resolved) if !trim(directory).eq_ignore_ascii_case(&trim(&resolved)) => {}
-            _ => return false,
-        }
-    }
-    let root = Path::new(directory).ancestors().last().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
-    !trim(directory).eq_ignore_ascii_case(&trim(&root))
+    let named = |id: &windows::core::GUID| known_folder(id).filter(|path| !path.is_empty());
+    let resolved = |id: &windows::core::GUID| named(id).and_then(|path| resolve_destination(&path));
+    let local = named(&FOLDERID_LocalAppData);
+    let data = |name: &str| local.as_ref().and_then(|local| resolve_destination(&Path::new(local).join(name).to_string_lossy()));
+    let folders = policy::ProtectedFolders {
+        data: vec![data("AudioMixer"), data("VineMix")],
+        personal: vec![resolved(&FOLDERID_Profile), resolved(&FOLDERID_LocalAppData), resolved(&FOLDERID_Documents)],
+        system: vec![resolved(&FOLDERID_Windows), resolved(&FOLDERID_System)],
+    };
+    policy::is_safe_destination(directory, &folders)
+}
+
+/// The `TOKEN_USER` at the start of what `GetTokenInformation` wrote, when
+/// it wrote a whole one.
+fn token_user(buffer: &[u8], written: u32) -> Option<TOKEN_USER> {
+    let written = written as usize;
+    // SAFETY: a whole TOKEN_USER lies inside the buffer.
+    (written >= std::mem::size_of::<TOKEN_USER>() && written <= buffer.len()).then(|| unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<TOKEN_USER>()) })
 }
 
 fn process_user(process: HANDLE) -> Option<String> {
@@ -243,10 +270,10 @@ fn process_user(process: HANDLE) -> Option<String> {
         return None;
     }
     let mut buffer = vec![0u8; required as usize];
+    let mut written = 0u32;
     // SAFETY: buffer sized as reported.
-    unsafe { GetTokenInformation(token.0, TokenUser, Some(buffer.as_mut_ptr().cast()), required, &mut required) }.ok()?;
-    // SAFETY: the buffer holds a TOKEN_USER.
-    let user = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<TOKEN_USER>()) };
+    unsafe { GetTokenInformation(token.0, TokenUser, Some(buffer.as_mut_ptr().cast()), required, &mut written) }.ok()?;
+    let user = token_user(&buffer, written)?;
     let mut text = PWSTR::null();
     // SAFETY: valid SID; freed with LocalFree.
     unsafe {
@@ -285,6 +312,12 @@ fn collect_processes(names: &[&str], mut read: impl FnMut(bool, &mut PROCESSENTR
     }
 }
 
+/// `OpenProcess` on an id that no longer names a process. Any other refusal
+/// leaves a process that may still be running.
+fn has_exited(error: &windows::core::Error) -> bool {
+    error.code() == ERROR_INVALID_PARAMETER.to_hresult()
+}
+
 /// The current user's VineMix or Audio Mixer sessions and install path safety.
 pub fn read_application(install_directory: Option<&Path>) -> Result<ApplicationResult, String> {
     let mut items = Vec::new();
@@ -303,9 +336,8 @@ pub fn read_application(install_directory: Option<&Path>) -> Result<ApplicationR
                 // SAFETY: plain open; closed by Handle.
                 let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
                     Ok(handle) => Handle(handle),
-                    Err(_) => {
-                        // SAFETY: plain query.
-                        if unsafe { GetLastError() } != ERROR_INVALID_PARAMETER {
+                    Err(error) => {
+                        if !has_exited(&error) {
                             items.push(ProcessEvidence { same_user: None, path: None, still_running: true });
                         }
                         continue;
@@ -331,6 +363,73 @@ pub fn read_application(install_directory: Option<&Path>) -> Result<ApplicationR
 mod tests {
     use super::*;
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    /// N-15: `C:\` trimmed to `C:` is the current folder on that drive, so
+    /// a drive root given as the destination was judged as some other folder.
+    #[test]
+    fn a_drive_root_resolves_to_itself() {
+        let current = std::env::current_dir().unwrap();
+        let root = current.ancestors().last().unwrap().to_string_lossy().into_owned();
+        assert!(root.ends_with('\\'), "{root}");
+        assert!(resolve_destination(&root).is_some_and(|resolved| resolved.eq_ignore_ascii_case(&root)), "{:?}", resolve_destination(&root));
+        let nested = format!("{root}vinemix-missing-{}\\", std::process::id());
+        assert!(resolve_destination(&nested).is_some_and(|resolved| resolved.eq_ignore_ascii_case(nested.trim_end_matches('\\'))));
+    }
+
+    /// N-16: an oversized `oem*.inf` is not loaded; it leaves the evidence
+    /// incomplete, like any other INF that could not be read.
+    #[test]
+    fn oversized_inf_files_are_not_loaded() {
+        let directory = std::env::temp_dir().join(format!("vinemix-setup-helper-inf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let inf = "[Version]\nClass=MEDIA\nProvider=\"VB-Audio Software\"\nDriverVer=10/07/2024,3.3.1.7\n[Manufacturer]\nVendor=Cable\n[Cable]\nDevice=Install,VBAudioVACWDM\n";
+        std::fs::write(directory.join("oem1.inf"), inf).unwrap();
+        std::fs::write(directory.join("other.inf"), vec![b' '; 4096]).unwrap();
+        let complete = read_packages_in(&directory, 1024);
+        assert!(complete.succeeded, "only oem*.inf files are read");
+        assert_eq!(complete.items.len(), 1);
+        assert_eq!(complete.items[0].version, "3.3.1.7");
+        let padded = format!("{inf}{}", " ".repeat(2048));
+        std::fs::write(directory.join("oem2.inf"), &padded).unwrap();
+        let capped = read_packages_in(&directory, 1024);
+        assert!(!capped.succeeded, "an INF over the limit is incomplete evidence");
+        assert_eq!(capped.items.len(), 1, "and is not parsed");
+        assert_eq!(read_capped(&directory.join("oem2.inf"), padded.len() as u64).map(|bytes| bytes.len()), Some(padded.len()));
+        assert!(!read_packages_in(&directory.join("missing"), 1024).succeeded);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// AUD-16: a failure is classified from the returned error, whatever
+    /// the thread's last-error value has become since.
+    #[test]
+    fn failures_are_classified_from_the_returned_error() {
+        let error = |code: WIN32_ERROR| windows::core::Error::from_hresult(code.to_hresult());
+        for last in [windows::Win32::Foundation::ERROR_SUCCESS, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER] {
+            // SAFETY: sets this thread's last-error value only.
+            unsafe { windows::Win32::Foundation::SetLastError(last) };
+            assert!(is_missing(&error(ERROR_FILE_NOT_FOUND)) && is_missing(&error(ERROR_PATH_NOT_FOUND)));
+            assert!(!is_missing(&error(ERROR_ACCESS_DENIED)), "an unreadable path is not a missing one");
+            assert!(has_exited(&error(ERROR_INVALID_PARAMETER)));
+            assert!(!has_exited(&error(ERROR_ACCESS_DENIED)), "a protected process may still be running");
+        }
+        let missing = std::env::temp_dir().join(format!("vinemix-missing-{}", std::process::id()));
+        assert_eq!(resolve_existing(&missing.to_string_lossy()), (None, true));
+    }
+
+    /// N-29: a short answer is not read as a `TOKEN_USER`.
+    #[test]
+    fn a_short_token_answer_is_refused() {
+        let size = std::mem::size_of::<TOKEN_USER>();
+        let buffer = vec![0u8; size + 28];
+        assert!(token_user(&buffer, size as u32).is_some());
+        assert!(token_user(&buffer, size as u32 - 1).is_none());
+        assert!(token_user(&buffer, 0).is_none());
+        assert!(token_user(&buffer[..size - 1], size as u32).is_none(), "more than the buffer holds");
+        // SAFETY: this process's own pseudo-handle.
+        let own = process_user(unsafe { windows::Win32::System::Threading::GetCurrentProcess() });
+        assert_eq!(own, vinemix_platform::current_user_sid().ok());
+    }
 
     #[test]
     fn process_snapshot_distinguishes_end_from_truncated_enumeration() {

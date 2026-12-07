@@ -3,10 +3,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod boot;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use eframe::egui;
 use vinemix_ui::connection::Expectations;
@@ -68,6 +70,62 @@ fn code(value: i32) -> ExitCode {
     ExitCode::from(u8::try_from(value).unwrap_or(1))
 }
 
+/// The message for a launch that ended in an error. A workspace that could
+/// not be opened keeps its own title and text; only a failure of the window
+/// itself is reported as one.
+fn startup_failure(preview: bool, workspace_error: Option<String>, window_error: &str) -> (&'static str, String) {
+    match workspace_error {
+        Some(error) if preview => ("VineMix · UI Preview", error),
+        Some(error) => ("VineMix · Could not open workspace", error),
+        None => ("VineMix", format!("The window could not be created. {window_error}")),
+    }
+}
+
+fn prepare_link(options: &Options, scope: &str, repaint: &Arc<dyn Fn() + Send + Sync>) -> Result<Arc<EngineLink>, String> {
+    let link = if options.preview {
+        let mut state = MixerState::new(true);
+        let mut snapshot = vinemix_ui::preview::create_snapshot(options.preview_waiting, options.preview_signal);
+        if let Some(fixture) = &options.preview_fixture {
+            let applied = std::fs::read_to_string(fixture).map_err(|e| e.to_string()).and_then(|text| vinemix_ui::preview::apply_fixture(&mut snapshot, &text));
+            if let Err(error) = applied {
+                return Err(error);
+            }
+        }
+        let _ = state.apply_preview_snapshot(snapshot, Vec::new());
+        state.needs_initial_frame = true;
+        let r = Arc::clone(repaint);
+        EngineLink::preview(state, Box::new(move || r()))
+    } else {
+        let engine = supervisor::resolve_engine_path()?;
+        supervisor::validate_engine(&engine)?;
+        if options.settings.is_none() && vinemix_platform::development_instance().is_none() {
+            vinemix_ui::migration::run_if_needed(scope, &engine)?;
+        }
+        paths::lifetime_log::start();
+        // Panics abort; leave the reason in desktop.log before the default report.
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            paths::lifetime_log::write(&format!("Fatal error: {info}"));
+            report(info);
+        }));
+        let mut state = MixerState::new(false);
+        if options.update_health.is_some() {
+            state.set_update_health_mode(true);
+        }
+        let expectations = Expectations {
+            engine_path: engine,
+            settings_path: paths::settings(),
+            release_version: vinemix_platform::release::VERSION.into(),
+        };
+        let r = Arc::clone(repaint);
+        EngineLink::new(state, expectations, Box::new(move || r()))
+    };
+    if options.background {
+        link.state().visible = false;
+    }
+    Ok(link)
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     if let Err(error) = vinemix_platform::checked_development_instance() {
@@ -88,7 +146,9 @@ fn main() -> ExitCode {
         let mut arguments = options.arguments.clone();
         arguments.push("--standalone-context".into());
         let directory = std::env::current_dir().unwrap_or_default();
-        return match platform::relaunch_from_shell(&executable, &arguments, &directory) {
+        // Only update recovery is started by Windows itself at sign-in.
+        let shell_wait = if options.apply_update.is_some() { platform::SHELL_WAIT } else { std::time::Duration::ZERO };
+        return match platform::relaunch_from_shell(&executable, &arguments, &directory, shell_wait) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => fail(
                 "VineMix · Could not start",
@@ -149,54 +209,7 @@ fn main() -> ExitCode {
             ctx.request_repaint();
         }
     });
-    let link = if options.preview {
-        let mut state = MixerState::new(true);
-        let mut snapshot = vinemix_ui::preview::create_snapshot(options.preview_waiting, options.preview_signal);
-        if let Some(fixture) = &options.preview_fixture {
-            let applied = std::fs::read_to_string(fixture).map_err(|e| e.to_string()).and_then(|text| vinemix_ui::preview::apply_fixture(&mut snapshot, &text));
-            if let Err(error) = applied {
-                return fail("VineMix · UI Preview", &error);
-            }
-        }
-        let _ = state.apply_preview_snapshot(snapshot, Vec::new());
-        state.needs_initial_frame = true;
-        let r = Arc::clone(&repaint);
-        EngineLink::preview(state, Box::new(move || r()))
-    } else {
-        let engine = match supervisor::resolve_engine_path() {
-            Ok(engine) => engine,
-            Err(error) => return fail("VineMix · Could not open workspace", &error),
-        };
-        if let Err(error) = supervisor::validate_engine(&engine) {
-            return fail("VineMix · Could not open workspace", &error);
-        }
-        if options.settings.is_none() && vinemix_platform::development_instance().is_none() {
-            if let Err(error) = vinemix_ui::migration::run_if_needed(&scope, &engine) {
-                return fail("VineMix · Could not open workspace", &error);
-            }
-        }
-        paths::lifetime_log::start();
-        // Panics abort; leave the reason in desktop.log before the default report.
-        let report = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            paths::lifetime_log::write(&format!("Fatal error: {info}"));
-            report(info);
-        }));
-        let mut state = MixerState::new(false);
-        if options.update_health.is_some() {
-            state.set_update_health_mode(true);
-        }
-        let expectations = Expectations {
-            engine_path: engine,
-            settings_path: paths::settings(),
-            release_version: vinemix_platform::release::VERSION.into(),
-        };
-        let r = Arc::clone(&repaint);
-        EngineLink::new(state, expectations, Box::new(move || r()))
-    };
-    if options.background {
-        link.state().visible = false;
-    }
+    let foreground = !options.background && !options.preview && options.update_health.is_none() && options.update_reverted.is_none();
     let (sender, receiver) = std::sync::mpsc::channel::<Command>();
     let _tray = (!options.preview).then(|| tray::Tray::start(sender.clone(), Arc::clone(&repaint)));
     let show_sender = sender.clone();
@@ -213,7 +226,7 @@ fn main() -> ExitCode {
     let (icon, title) = (include_bytes!("../assets/branding/app.png").as_slice(), "VineMix · Patch workspace");
     let icon = eframe::icon_data::from_png_bytes(icon).ok();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if options.preview { "VineMix · UI Preview" } else { title })
+        .with_title(if options.preview { "VineMix · UI Preview" } else if foreground { "VineMix · Starting" } else { title })
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([900.0, 580.0])
         .with_decorations(false)
@@ -234,21 +247,62 @@ fn main() -> ExitCode {
         rollback_notice: options.update_reverted.as_deref().map(update::session::rollback_notice),
         repaint: Arc::clone(&repaint),
     };
-    let start_link = Arc::clone(&link);
+
+    let boot_exit = Arc::clone(&exit_code);
+    let preview = options.preview;
+    let preparation = boot::Preparation::default();
+    let boot_preparation = preparation.clone();
+    let workspace_error = Arc::new(Mutex::new(None));
+    let creator_error = Arc::clone(&workspace_error);
     let result = eframe::run_native(
         "VineMix",
         native,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            start_link.start();
-            Ok(Box::new(App::new(cc, start_link, receiver, sender, startup)))
+            let make_link = move || prepare_link(&options, &scope, &repaint);
+            let finish = move |ctx: &egui::Context, link: Arc<EngineLink>, receiver| {
+                link.start();
+                App::new(ctx, link, receiver, sender, startup)
+            };
+            if foreground {
+                Ok(Box::new(boot::BootWindow::new(cc.egui_ctx.clone(), boot_exit, &boot_preparation, receiver, make_link, finish)))
+            } else {
+                match make_link() {
+                    Ok(link) => Ok(Box::new(finish(&cc.egui_ctx, link, receiver))),
+                    Err(error) => {
+                        // eframe reports any creator error as a window failure.
+                        *creator_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.clone());
+                        Err(error.into())
+                    }
+                }
+            }
         }),
     );
     drop(show_listener);
     drop(_tray);
+    // Before this session's ownership is released and the process ends.
+    preparation.wait();
     drop(ownership);
     match result {
         Ok(()) => code(exit_code.load(Ordering::Acquire)),
-        Err(error) => fail("VineMix", &format!("The window could not be created. {error}")),
+        Err(error) => {
+            let workspace_error = workspace_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let (title, text) = startup_failure(preview, workspace_error, &error.to_string());
+            fail(title, &text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::startup_failure;
+
+    /// AUD-18: a workspace that cannot be opened is not a window failure.
+    #[test]
+    fn workspace_errors_keep_their_own_wording() {
+        let engine = "The audio engine is missing.".to_owned();
+        assert_eq!(startup_failure(false, Some(engine.clone()), "creator failed"), ("VineMix · Could not open workspace", engine.clone()));
+        assert_eq!(startup_failure(true, Some(engine.clone()), "creator failed"), ("VineMix · UI Preview", engine));
+        assert_eq!(startup_failure(false, None, "no display"), ("VineMix", "The window could not be created. no display".to_owned()));
     }
 }

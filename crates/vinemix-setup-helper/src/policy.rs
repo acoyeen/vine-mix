@@ -111,21 +111,67 @@ pub fn evaluate(family: DriverFamily, devices: &Evidence<DeviceEvidence>, packag
     DriverResult { succeeded: true, installed: false, state: "Missing".into(), detail: "No matching device or staged driver package found.".into(), version: String::new() }
 }
 
+/// Drops trailing separators, except the one that makes a drive root:
+/// `C:` alone names the current folder on that drive, not `C:\`.
+pub fn trim_trailing_separator(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.ends_with(':') && path.len() > 2 { &path[..3] } else { trimmed }
+}
+
 fn trim_separator(path: &str) -> String {
     let full = std::path::absolute(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_owned());
-    if full.len() > 3 { full.trim_end_matches('\\').to_owned() } else { full }
+    trim_trailing_separator(&full).to_owned()
+}
+
+/// What every path inside `directory` starts with. A drive root already
+/// ends in its separator.
+fn inside_prefix(directory: &str) -> String {
+    let mut prefix = trim_separator(directory).to_lowercase();
+    if !prefix.ends_with('\\') {
+        prefix.push('\\');
+    }
+    prefix
 }
 
 fn is_within(path: &str, directory: &str) -> bool {
-    let prefix = trim_separator(directory) + "\\";
-    trim_separator(path).to_lowercase().starts_with(&prefix.to_lowercase())
+    let (path, prefix) = (trim_separator(path).to_lowercase(), inside_prefix(directory));
+    path.len() > prefix.len() && path.starts_with(&prefix)
 }
 
 /// Same directory or a descendant, after final-path resolution.
 pub fn is_same_or_within(directory: &str, parent: &str) -> bool {
-    let normalized = trim_separator(directory).to_lowercase();
-    let root = trim_separator(parent).to_lowercase();
-    normalized == root || normalized.starts_with(&(root + "\\"))
+    is_same(directory, parent) || is_within(directory, parent)
+}
+
+fn is_same(left: &str, right: &str) -> bool {
+    trim_separator(left).to_lowercase() == trim_separator(right).to_lowercase()
+}
+
+/// The folders an install destination is checked against, each resolved to
+/// its final path. `None` is a folder Windows could not name or resolve: the
+/// destination is then refused, never waved through.
+#[derive(Clone, Debug, Default)]
+pub struct ProtectedFolders {
+    /// VineMix's own data: neither these folders nor anything under them.
+    pub data: Vec<Option<String>>,
+    /// The profile, its local data and Documents: not the folder itself (the
+    /// default destination lies beneath one of them).
+    pub personal: Vec<Option<String>>,
+    /// Windows and its system folder: neither these nor anything under them.
+    pub system: Vec<Option<String>>,
+}
+
+/// Whether Setup may install into `directory` (already resolved).
+pub fn is_safe_destination(directory: &str, folders: &ProtectedFolders) -> bool {
+    let resolved = |folders: &[Option<String>]| folders.iter().cloned().collect::<Option<Vec<String>>>();
+    let (Some(data), Some(personal), Some(system)) = (resolved(&folders.data), resolved(&folders.personal), resolved(&folders.system)) else {
+        return false;
+    };
+    if data.iter().chain(&system).any(|folder| is_same_or_within(directory, folder)) || personal.iter().any(|folder| is_same(directory, folder)) {
+        return false;
+    }
+    let root = std::path::Path::new(directory).ancestors().last().map(|root| root.to_string_lossy().into_owned()).unwrap_or_default();
+    !is_same(directory, &root)
 }
 
 pub fn evaluate_processes(processes: &[ProcessEvidence], mut succeeded: bool, install_directory: Option<&str>) -> ApplicationResult {
@@ -241,13 +287,72 @@ pub fn self_tests() -> Result<usize, String> {
     require(is_same_or_within(r"C:\Data\AudioMixer\Nested", r"C:\Data\AudioMixer"), "protected data descendant blocked after final-path resolution")?;
     require(is_same_or_within(r"C:\Data\AudioMixer", r"C:\Data\AudioMixer"), "protected data directory blocked after final-path resolution")?;
     require(!is_same_or_within(r"C:\Data\AudioMixer2", r"C:\Data\AudioMixer"), "protected data sibling prefix remains distinct")?;
+    require(trim_trailing_separator(r"C:\") == r"C:\" && trim_trailing_separator(r"C:\Sub\") == r"C:\Sub", "a drive root keeps its separator")?;
+    require(is_same_or_within(r"C:\Sub", r"C:\") && is_within(r"C:\Sub\VineMix.exe", r"C:\") && !is_within(r"C:\", r"C:\"), "a drive root contains its folders")?;
+    let folder = |path: &str| Some(path.to_owned());
+    let folders = ProtectedFolders {
+        data: vec![folder(r"C:\Users\Example\AppData\Local\AudioMixer"), folder(r"C:\Users\Example\AppData\Local\VineMix")],
+        personal: vec![folder(r"C:\Users\Example"), folder(r"C:\Users\Example\AppData\Local"), folder(r"C:\Users\Example\Documents")],
+        system: vec![folder(r"C:\Windows"), folder(r"C:\Windows\System32")],
+    };
+    require(is_safe_destination(target, &folders) && is_safe_destination(r"D:\Apps\VineMix", &folders), "ordinary destinations accepted")?;
+    for unsafe_destination in [r"C:\", r"C:\Windows", r"C:\Windows\Sub", r"C:\Windows\System32\drivers", r"C:\Users\Example\Documents", r"C:\Users\Example\AppData\Local\VineMix\App"] {
+        require(!is_safe_destination(unsafe_destination, &folders), &format!("{unsafe_destination} refused as a destination"))?;
+    }
+    let unresolved = ProtectedFolders { system: vec![folder(r"C:\Windows"), None], ..folders.clone() };
+    require(!is_safe_destination(target, &unresolved), "an unresolved protected folder refuses every destination")?;
     Ok(checks)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn self_tests_pass() {
-        assert_eq!(super::self_tests().unwrap(), 33);
+        assert_eq!(self_tests().unwrap(), 43);
+    }
+
+    /// N-15 and N-30: `C:\` must stay `C:\` (not the drive-relative `C:`),
+    /// and a drive root contains everything on its drive.
+    #[test]
+    fn drive_roots_keep_their_separator_and_contain_their_folders() {
+        assert_eq!(trim_trailing_separator(r"C:\"), r"C:\");
+        assert_eq!(trim_trailing_separator(r"C:\\"), r"C:\");
+        assert_eq!(trim_trailing_separator(r"C:\Sub\"), r"C:\Sub");
+        assert_eq!(trim_trailing_separator(r"C:\Sub"), r"C:\Sub");
+        assert_eq!(trim_trailing_separator(r"\\server\share\"), r"\\server\share");
+        assert!(is_within(r"C:\Sub\VineMix.exe", r"C:\"));
+        assert!(is_within(r"C:\Sub\VineMix.exe", r"C:\Sub\"));
+        assert!(!is_within(r"C:\Sub", r"C:\Sub\"));
+        assert!(!is_within(r"D:\Sub\VineMix.exe", r"C:\"));
+        assert!(is_same_or_within(r"C:\", r"C:\") && is_same_or_within(r"C:\Sub\", r"C:\"));
+        assert!(!is_same_or_within(r"C:\", r"C:\Sub\"));
+    }
+
+    /// N-30: Windows and System32 protect their whole trees, and a folder
+    /// that cannot be resolved refuses the destination instead of being skipped.
+    #[test]
+    fn destinations_under_windows_or_with_unresolved_folders_are_refused() {
+        let folder = |path: &str| Some(path.to_owned());
+        let folders = ProtectedFolders {
+            data: vec![folder(r"C:\Users\Example\AppData\Local\VineMix")],
+            personal: vec![folder(r"C:\Users\Example"), folder(r"C:\Users\Example\AppData\Local")],
+            system: vec![folder(r"C:\Windows"), folder(r"C:\Windows\System32")],
+        };
+        assert!(is_safe_destination(r"C:\Users\Example\AppData\Local\Programs\VineMix", &folders));
+        assert!(!is_safe_destination(r"C:\Windows\VineMix", &folders));
+        assert!(!is_safe_destination(r"C:\WINDOWS\System32\VineMix", &folders));
+        assert!(!is_safe_destination(r"C:\Users\Example\AppData\Local", &folders));
+        assert!(!is_safe_destination(r"C:\", &folders));
+        for missing in 0..3 {
+            let mut unresolved = folders.clone();
+            match missing {
+                0 => unresolved.data[0] = None,
+                1 => unresolved.personal[1] = None,
+                _ => unresolved.system[0] = None,
+            }
+            assert!(!is_safe_destination(r"C:\Users\Example\AppData\Local\Programs\VineMix", &unresolved), "{missing}");
+        }
     }
 }

@@ -14,9 +14,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The released 0.5 application: .NET desktop and native engine. This job
-  # compiles no Rust; a green result here says nothing about the Rust candidate.
+  # The 0.5 compatibility and parity reference: the .NET desktop and the C++
+  # engine, kept for 0.5 update records and audio parity. This job compiles no
+  # Rust; a green result here says nothing about the released application.
   verify:
+    name: 0.5 compatibility and parity reference (.NET and C++)
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -91,13 +93,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The Rust candidate: pinned toolchain and target, lint gate, every test
-  # suite against its expected counts, the C/C++ parity oracle and the update
-  # record cross-check with the 0.5 serializer (scripts/verify-rust.ps1).
+  # The released 0.6 application, in Rust: pinned toolchain and target, lint
+  # gate, every test suite against its expected counts, the C/C++ parity oracle
+  # and the update record cross-check with the 0.5 serializer
+  # (scripts/verify-rust.ps1).
   # Nothing may be skipped here: missing reference sources fail the build and
   # an unaccounted ignored test fails the run.
   rust:
-    name: Rust candidate (build, lint, tests, parity)
+    name: Rust application (build, lint, tests, parity)
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -145,7 +148,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'The locked crates could not be fetched.' }
       - name: Provide parity reference sources
         run: ./scripts/fetch-reference-sources.ps1
-      - name: Verify the Rust candidate
+      - name: Verify the Rust application
         run: ./scripts/verify-rust.ps1 -ResultDirectory "$env:RUNNER_TEMP/vinemix-rust-verification"
       - name: Build and smoke-test the installed and standalone Rust packages
         run: ./scripts/build-rust-release.ps1 -SkipInstaller -StageDirectory "$env:RUNNER_TEMP/vinemix-rust-package"

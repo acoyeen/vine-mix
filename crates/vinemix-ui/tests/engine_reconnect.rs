@@ -33,7 +33,7 @@ fn desktop_connection_survives_an_engine_side_idle_release() {
         let served = scope.spawn(|| run_on(&engine, &pipe, limits));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Identity expectations are for the real per-user endpoint.
-            let mut connection = Connection::with_pipe(pipe.clone(), None);
+            let mut connection = Connection::with_pipe(pipe.clone(), None).unwrap();
             let first = connection.request("snapshot", None, None, &cancel).expect("first request");
             assert!(first.ok && first.snapshot.is_some());
             for round in 0..3 {

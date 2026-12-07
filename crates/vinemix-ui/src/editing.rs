@@ -382,7 +382,7 @@ fn valid_shape(root: &Value) -> bool {
             node,
             &["id", "kind", "name", "x", "y", "gainDb", "muted", "device", "app", "bypass", "collapsed", "balance", "eqBands", "compressor"],
             &[
-                "controlMultiplier", "mono", "autoAssignDevice", "denoiser", "deEsser", "plosive", "reverb", "echo", "distortion", "voiceColor",
+                "controlMultiplier", "mono", "autoAssignDevice", "direct", "denoiser", "deEsser", "plosive", "reverb", "echo", "distortion", "voiceColor",
                 "expander", "alignmentDelay", "dynamicsUiVersion", "ducking", "stereoWidth", "panPosition", "crossfadePosition", "crossfadeCurve",
             ],
         );

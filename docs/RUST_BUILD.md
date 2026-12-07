@@ -21,7 +21,7 @@ behaviour.
 | `vinemix-platform` | Release metadata and Windows paths |
 | `vinemix-setup-helper` | Setup detection helper |
 | `vinemix-oracle` | Test only: the unmodified 0.5 C/C++ DSP, compiled as a parity reference |
-| `vinemix-ipc` | Placeholder; contains no code yet |
+| `vinemix-ipc` | Control protocol version 1: the version and the field, command and error-code names shared by the engine and the desktop |
 
 Facts that differ from older planning text:
 

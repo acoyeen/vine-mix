@@ -12,7 +12,6 @@ pub const MAXIMUM_CONTROL_MESSAGE_BYTES: usize = 256 * 1024;
 /// Requests and ordinary v1 reply lines retain their original limit.
 pub const MAXIMUM_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub const CONFIGURATION_VERSION: i32 = 2;
-pub const CONTROL_PROTOCOL_VERSION: i32 = 1;
 
 /// Node and cable volumes: finite, -60 to +12 dB.
 pub fn check_gain_db(value: f64) -> Result<(), ModelError> {

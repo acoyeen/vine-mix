@@ -237,6 +237,7 @@ pub fn reset_node_settings(node: &mut GraphNode) {
     node.control_multiplier = defaults.control_multiplier;
     node.mono = defaults.mono;
     node.device.channel = -1;
+    node.direct = defaults.direct;
     node.bypass = defaults.bypass;
     node.balance = defaults.balance;
     node.collapsed = false;
@@ -862,6 +863,50 @@ pub mod bindings {
         changed
     }
 
+    /// Whether two output bindings name one device.
+    pub fn same_output_device(a: &DeviceBinding, b: &DeviceBinding) -> bool {
+        (!a.id.is_empty() && a.id == b.id) || (!a.stable_id.is_empty() && a.stable_id == b.stable_id)
+    }
+
+    /// Direct output is a property of the device: Listening outputs that
+    /// share a device share one stream, so it is on for all of them when it
+    /// is on for any (the engine applies the same rule).
+    pub fn device_is_direct(graph: &AudioGraph, node: &GraphNode) -> bool {
+        node.kind == "output"
+            && (node.direct || graph.nodes.iter().any(|n| n.kind == "output" && n.direct && same_output_device(&n.device, &node.device)))
+    }
+
+    /// Turns Direct on or off for the device `node_id` uses now, on every
+    /// Listening output that shares it. The device is read here, not when
+    /// the control was clicked, so a replayed edit follows a device that
+    /// changed in between.
+    pub fn set_device_direct(graph: &mut AudioGraph, node_id: &str, value: bool) {
+        let Some(device) = graph.nodes.iter().find(|n| n.id == node_id && n.kind == "output").map(|n| n.device.clone()) else { return };
+        for node in graph.nodes.iter_mut().filter(|n| n.kind == "output") {
+            if node.id == node_id || same_output_device(&node.device, &device) {
+                node.direct = value;
+            }
+        }
+    }
+
+    /// Assigns the device the user chose. Direct stays with the device: a
+    /// Listening output moved to another device takes that device's state
+    /// instead of carrying its own along.
+    pub fn assign_device(graph: &mut AudioGraph, node_id: &str, binding: &DeviceBinding) {
+        let Some(index) = graph.nodes.iter().position(|n| n.id == node_id) else { return };
+        if graph.nodes[index].kind == "output" && !same_output_device(&graph.nodes[index].device, binding) {
+            let direct = graph
+                .nodes
+                .iter()
+                .enumerate()
+                .any(|(other, n)| other != index && n.kind == "output" && n.direct && same_output_device(&n.device, binding));
+            graph.nodes[index].direct = direct;
+        }
+        let node = &mut graph.nodes[index];
+        node.device = binding.clone();
+        node.auto_assign_device = binding.assigned();
+    }
+
     pub fn same(binding: &DeviceBinding, endpoint: &Endpoint) -> bool {
         (!binding.id.is_empty() && binding.id == endpoint.id) || (!binding.stable_id.is_empty() && binding.stable_id == endpoint.stable_id)
     }
@@ -923,7 +968,7 @@ pub mod reasons {
     }
 
     pub fn is_revision_conflict(error_code: &str, error: &str) -> bool {
-        error_code == "revision_conflict" || (error_code.is_empty() && error == "Configuration revision conflict. Refresh and retry your change.")
+        error_code == vinemix_ipc::error_code::REVISION_CONFLICT || (error_code.is_empty() && error == "Configuration revision conflict. Refresh and retry your change.")
     }
 
     pub fn detail(node: &GraphNode, path: Option<&PathState>) -> String {
@@ -1014,6 +1059,86 @@ pub fn application_label(application: &ApplicationInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ISSUE-063: Direct belongs to the device, so Listening outputs that
+    /// share one read the same state; other devices and node kinds do not.
+    #[test]
+    fn direct_output_is_shared_by_outputs_on_one_device() {
+        let bound = |kind: &str, id: &str, stable: &str| {
+            let mut node = new_node(kind, 0.0, 0.0);
+            node.device = DeviceBinding { id: id.into(), stable_id: stable.into(), name: "Example".into(), channel: -1 };
+            node
+        };
+        let mut graph = fresh();
+        graph.nodes = vec![
+            bound("output", "{phones}", "stable-phones"),
+            // The same device saved before its endpoint ID changed.
+            bound("output", "{phones-old}", "stable-phones"),
+            bound("output", "{speakers}", "stable-speakers"),
+            bound("output", "", ""),
+            bound("virtualOutput", "{phones}", "stable-phones"),
+        ];
+        assert!(graph.nodes.iter().all(|n| !bindings::device_is_direct(&graph, n)), "off unless asked");
+        graph.nodes[1].direct = true;
+        let states: Vec<bool> = graph.nodes.iter().map(|n| bindings::device_is_direct(&graph, n)).collect();
+        assert_eq!(states, [true, true, false, false, false]);
+        // Two unassigned outputs are not one device.
+        graph.nodes[1].direct = false;
+        graph.nodes[3].direct = true;
+        graph.nodes.push(bound("output", "", ""));
+        let states: Vec<bool> = graph.nodes.iter().map(|n| bindings::device_is_direct(&graph, n)).collect();
+        assert_eq!(states, [false, false, false, true, false, false]);
+    }
+
+    /// N-05: Direct stays with the device when an output moves to another.
+    #[test]
+    fn direct_output_does_not_follow_a_node_to_another_device() {
+        let binding = |id: &str| DeviceBinding { id: id.into(), stable_id: String::new(), name: "Example".into(), channel: -1 };
+        let output = |id: &str, device: &str| {
+            let mut node = new_node("output", 0.0, 0.0);
+            node.id = id.into();
+            node.device = binding(device);
+            node
+        };
+        let mut graph = fresh();
+        graph.nodes = vec![output("a", "{phones}"), output("b", "{phones}"), output("c", "{speakers}")];
+        bindings::set_device_direct(&mut graph, "a", true);
+        assert_eq!(graph.nodes.iter().map(|n| n.direct).collect::<Vec<_>>(), [true, true, false]);
+        // Moved to a shared-mode device, the output no longer asks for
+        // exclusive use of it; the device it left keeps its setting.
+        bindings::assign_device(&mut graph, "a", &binding("{speakers}"));
+        assert_eq!(graph.nodes.iter().map(|n| n.direct).collect::<Vec<_>>(), [false, true, false]);
+        assert!(graph.nodes[0].auto_assign_device);
+        // Joining a Direct device takes its state; choosing the same device
+        // again changes nothing.
+        bindings::assign_device(&mut graph, "c", &binding("{phones}"));
+        bindings::assign_device(&mut graph, "b", &binding("{phones}"));
+        assert_eq!(graph.nodes.iter().map(|n| n.direct).collect::<Vec<_>>(), [false, true, true]);
+        // Unassigned outputs are not one device.
+        bindings::assign_device(&mut graph, "b", &DeviceBinding::default());
+        assert_eq!(graph.nodes.iter().map(|n| n.direct).collect::<Vec<_>>(), [false, false, true]);
+        // The toggle resolves the device when it is applied: replayed after
+        // the node moved, it changes the device the node is on now.
+        bindings::assign_device(&mut graph, "a", &binding("{phones}"));
+        bindings::set_device_direct(&mut graph, "a", false);
+        assert_eq!(graph.nodes.iter().map(|n| n.direct).collect::<Vec<_>>(), [false, false, false]);
+        // Reset returns the control to its default.
+        graph.nodes[2].direct = true;
+        reset_node_settings(&mut graph.nodes[2]);
+        assert!(!graph.nodes[2].direct);
+    }
+
+    /// A new Listening output shows the Direct control; other nodes do not.
+    #[test]
+    fn only_listening_outputs_offer_direct() {
+        use crate::ui::controls::{items, Item};
+        let has = |kind: &str| items(&new_node(kind, 0.0, 0.0)).iter().any(|i| matches!(i, Item::Direct));
+        assert!(has("output"));
+        for kind in ["virtualOutput", "microphone", "virtualInput", "appInput", "mix"] {
+            assert!(!has(kind), "{kind}");
+        }
+        assert!(!new_node("output", 0.0, 0.0).direct);
+    }
 
     #[test]
     fn fresh_graph_is_valid_and_matches_engine_rules() {

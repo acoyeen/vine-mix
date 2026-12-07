@@ -86,6 +86,40 @@ paths, opened a responsive app window, and preserved the saved settings file byt
 for byte. The original evidence and engine backup are retained privately outside
 the repository under the historical stream-isolation record.
 
+## Listening outputs in screen shares and recordings
+
+**A Listening output normally plays through Windows shared mode, like any other
+application.** A capture of all system audio therefore receives it as well as the
+original application's own playback. When an application is routed through
+VB-CABLE, the person sharing hears only the mixer's copy; a viewer of a
+whole-screen share, or a recording of all system audio, can receive both copies,
+the mixer's arriving later. A capture probe measured this on 25 November 2026:
+the same sound appeared twice, about 169 ms apart, on one Windows 11 machine.
+See [ISSUE-063](KNOWN_ISSUES.md#issue-063) for the method and its limits.
+
+**Direct on a Listening output opens its device with exclusive WASAPI** (unreleased).
+The output then has no stream in Windows' shared playback mix, so other programs'
+captures cannot include it. Viewers and recordings receive the application's
+original playback only, without the mixer's processing or levels.
+
+Direct has costs, which is why it is off unless chosen:
+
+- No other program can play to that device while VineMix holds it. Route what
+  you want to hear through the mixer.
+- Windows volume, enhancements and spatial sound for that device do not apply.
+- The device must allow exclusive control in its Windows sound properties and
+  accept a stereo format VineMix can write. The engine offers 32-bit, 24-bit and
+  16-bit PCM and 32-bit float at 48, 44.1 and 96 kHz, widest first.
+- If the device is busy or refuses, the output stays stopped and shows the
+  reason. It never falls back to shared playback, which would silently bring the
+  doubled audio back.
+- Listening outputs that share a device share one stream and switch together.
+
+Without Direct, share the application's window instead of the whole screen, and
+record one source instead of all system audio. Sending an application to the
+Virtual output while also sharing its audio still reaches viewers twice, through
+voice chat and through the share; that is routing, and Direct does not change it.
+
 ## Implemented behavior
 
 - Discovery combines visible applications and Windows render audio sessions in the current login session. Multi-process applications are grouped under a parent with the same executable path where possible. The displayed name stays stable as a song or browser title changes.

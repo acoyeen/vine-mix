@@ -143,7 +143,7 @@ pub fn read_integer_setting(value: &Value, minimum: i64, maximum: i64, message: 
     }
     let Value::Number(number) = value else { unreachable!() };
     if let Some(unsigned) = number.as_u64() {
-        if unsigned > maximum as u64 || (minimum > 0 && unsigned < minimum as u64) {
+        if maximum < 0 || unsigned > maximum as u64 || (minimum > 0 && unsigned < minimum as u64) {
             return Err(ModelError::invalid(message));
         }
         return Ok(unsigned as i64);
@@ -224,6 +224,10 @@ mod tests {
         assert!(read_integer_setting(&json!(256), -1, 255, message).is_err());
         assert!(read_integer_setting(&json!(1.0), -1, 255, message).is_err(), "floats are not integers");
         assert!(read_integer_setting(&json!(u64::MAX), -1, 255, message).is_err());
+        // N-35: a range that lies wholly below zero admits no positive value.
+        assert!(read_integer_setting(&json!(5), -10, -1, message).is_err());
+        assert!(read_integer_setting(&json!(0), -10, -1, message).is_err());
+        assert_eq!(read_integer_setting(&json!(-3), -10, -1, message).unwrap(), -3);
     }
 
     #[test]

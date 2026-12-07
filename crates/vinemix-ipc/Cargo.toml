@@ -1,6 +1,6 @@
 [package]
 name = "vinemix-ipc"
-description = "Control protocol v1 (JSON, compatible) and v2 (framed, push telemetry) over a secured named pipe."
+description = "Control protocol version 1: the names shared by the engine and the desktop."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,3 @@ publish.workspace = true
 
 [lints]
 workspace = true
-
-[dependencies]
-vinemix-model.workspace = true

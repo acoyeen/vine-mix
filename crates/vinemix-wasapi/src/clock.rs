@@ -83,6 +83,25 @@ pub fn failure_message(result: i32, exclusive: bool) -> String {
     }
 }
 
+/// The message for a Listening output with Direct on that could not open in
+/// exclusive mode, or `None` for failures that read the same as shared ones.
+/// The output stays stopped: sharing instead would put it back into other
+/// programs' captures without saying so.
+pub fn direct_listening_failure_message(result: i32) -> Option<&'static str> {
+    Some(match result {
+        AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED => {
+            "Direct output is not allowed; enable exclusive control in this device's Windows sound properties, or turn Direct off"
+        }
+        AUDCLNT_E_DEVICE_IN_USE => "Direct output is busy; another app has exclusive use of this device",
+        AUDCLNT_E_UNSUPPORTED_FORMAT => "This device has no supported direct output format; turn Direct off to share it",
+        AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED | AUDCLNT_E_BUFFER_SIZE_ERROR | AUDCLNT_E_INVALID_DEVICE_PERIOD => {
+            "This device could not open a direct output buffer; retry audio or turn Direct off"
+        }
+        E_ACCESSDENIED => "Windows denied direct output access; check this device's sound settings",
+        _ => return None,
+    })
+}
+
 /// The path state a failure leaves the stream in.
 pub fn failure_state(result: i32) -> &'static str {
     match result {
@@ -129,5 +148,11 @@ mod tests {
         assert!(failure_message(AUDCLNT_E_DEVICE_IN_USE, true).starts_with("Direct virtual output is busy"));
         assert_eq!(failure_message(0x8000_4005_u32 as i32, false), "Audio stream error 0x80004005");
         assert_eq!(failure_reason(E_ACCESSDENIED), "access_denied");
+        // A Direct listening output names its own remedy, never VAC Lite.
+        for code in [AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED, AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_UNSUPPORTED_FORMAT, E_ACCESSDENIED] {
+            let message = direct_listening_failure_message(code).expect("a specific message");
+            assert!(message.to_lowercase().contains("direct") && !message.contains("VAC"), "{message}");
+        }
+        assert_eq!(direct_listening_failure_message(AUDCLNT_E_DEVICE_INVALIDATED), None);
     }
 }

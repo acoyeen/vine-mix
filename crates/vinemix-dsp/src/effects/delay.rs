@@ -196,6 +196,13 @@ impl Echo {
     }
 
     fn read(&self, delay: f64) -> Frame {
+        // Every real tap is at least 481 frames old. A delay of zero or less
+        // belongs to an echo that was reset and not configured again: it
+        // would read the oldest frame in the ring, scaled by a negative
+        // fraction, as if it were new.
+        if delay <= 0.0 {
+            return Frame::SILENT;
+        }
         let whole = delay as usize;
         let fraction = delay - whole as f64;
         let capacity = ECHO_HISTORY_FRAMES;
@@ -431,6 +438,27 @@ mod tests {
             old.process(Frame::SILENT);
         }
         assert_eq!(old.process(Frame::SILENT).wet, Frame::SILENT);
+    }
+
+    /// N-14: the engine configures an echo before every quantum, so a reset
+    /// one is never adopted unconfigured there. If it were, its retiring
+    /// tail must be silence, not old audio read at a delay of zero or less.
+    #[test]
+    fn a_reset_echo_retires_in_silence() {
+        let mut old = Echo::new();
+        old.configure(&EchoSettings { time_ms: 20.0, repeats: 3, mix: 1.0 });
+        for _ in 0..2000 {
+            old.process(Frame::new(0.5, -0.5));
+        }
+        old.reset();
+        assert_eq!(old.taps(0), Frame::SILENT);
+        let mut new = Echo::new();
+        new.adopt(&mut old, true);
+        for i in 0..TRANSITION {
+            assert_eq!(old.process(Frame::SILENT).wet, Frame::SILENT, "retired frame {i}");
+        }
+        new.configure(&EchoSettings { time_ms: 20.0, repeats: 3, mix: 1.0 });
+        assert_eq!(new.process(Frame::SILENT).wet, Frame::SILENT);
     }
 }
 

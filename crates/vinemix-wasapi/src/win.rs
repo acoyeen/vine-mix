@@ -181,5 +181,4 @@ pub const fn hresult_from_win32(code: u32) -> HRESULT {
     if code == 0 { HRESULT(0) } else { HRESULT(((code & 0xFFFF) | 0x8007_0000) as i32) }
 }
 
-pub const S_FALSE: HRESULT = HRESULT(1);
 pub const ERROR_TIMEOUT: u32 = 1460;

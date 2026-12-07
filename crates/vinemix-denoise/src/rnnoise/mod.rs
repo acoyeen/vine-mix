@@ -7,7 +7,9 @@
 //! sample (checked by `tests/rnnoise_reference.rs`).
 
 pub mod fft;
-pub mod nnet;
+// Not public: `compute_rnn` trusts its caller to pass a kernel this CPU
+// supports, which `RnNoise::with_kernel` checks.
+mod nnet;
 pub mod pitch;
 #[rustfmt::skip]
 pub mod tables;

@@ -6,6 +6,7 @@
 //! update worker, stops the verified engine cleanly and exits; any failure
 //! keeps the current session open.
 
+mod cache;
 use crate::ui::widgets::Tip as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -21,10 +22,13 @@ use super::widgets;
 use crate::link::EngineLink;
 
 enum Job {
+    Restore(Receiver<Result<(Offer, Downloaded), String>>),
     Check(Receiver<Result<CheckResult, Failure>>, bool),
     Download(Receiver<Result<Downloaded, Failure>>),
     Install(Receiver<Result<(), String>>),
 }
+
+const IDLE_MESSAGE: &str = "Check for a newer VineMix release on GitHub.";
 
 pub struct UpdatesUi {
     message: String,
@@ -37,6 +41,12 @@ pub struct UpdatesUi {
     /// The first scheduled check after startup honours the daily stamp.
     respect_stamp: bool,
     automatic_enabled: Option<bool>,
+    automatic_download_job: bool,
+    cold_start: bool,
+    suspended: bool,
+    /// Housekeeping of old update files is still owed to this session.
+    tidy_pending: bool,
+    last_check: Option<String>,
     /// Report the next automatic result (the preference was just turned on).
     show_automatic_result: bool,
     /// A design preview never contacts GitHub (`UpdateController(preview)`).
@@ -55,7 +65,7 @@ impl std::fmt::Debug for UpdatesUi {
 impl Default for UpdatesUi {
     fn default() -> Self {
         Self {
-            message: "Check for a newer VineMix release on GitHub.".into(),
+            message: IDLE_MESSAGE.into(),
             offer: None,
             download: None,
             job: None,
@@ -64,6 +74,11 @@ impl Default for UpdatesUi {
             next_automatic: None,
             respect_stamp: false,
             automatic_enabled: None,
+            automatic_download_job: false,
+            cold_start: false,
+            suspended: false,
+            tidy_pending: false,
+            last_check: None,
             show_automatic_result: false,
             preview: false,
             exit_requested: false,
@@ -78,24 +93,32 @@ fn updates_root() -> std::path::PathBuf {
 
 /// `last-successful-check.txt`: the round-trip UTC time of the last automatic
 /// check that reached GitHub (shared with 0.5).
-fn stamp_path() -> std::path::PathBuf {
-    updates_root().join("last-successful-check.txt")
+fn stamp_path(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("last-successful-check.txt")
 }
 
-fn read_stamp() -> Option<crate::update::model::UtcTime> {
-    let text = std::fs::read_to_string(stamp_path()).ok()?;
+fn read_stamp(root: &std::path::Path) -> Option<crate::update::model::UtcTime> {
+    let text = std::fs::read_to_string(stamp_path(root)).ok()?;
     crate::update::model::UtcTime::parse(text.trim())
 }
 
-fn write_stamp() {
+fn write_stamp(root: &std::path::Path) {
     // Keep the in-memory daily cadence when storage is unavailable.
-    if crate::update::files::create_private_directory(&updates_root()).is_ok() {
-        let _ = std::fs::write(stamp_path(), crate::update::model::UtcTime::now().format());
+    if crate::update::files::create_private_directory(root).is_ok() {
+        let _ = std::fs::write(stamp_path(root), crate::update::model::UtcTime::now().format());
     }
 }
 
 const DAILY: Duration = Duration::from_secs(24 * 3600);
 const RETRY: Duration = Duration::from_secs(15 * 60);
+
+pub fn automatic_help() -> &'static str {
+    if vinemix_platform::development_instance().is_some() {
+        "Automatic updates are unavailable in an isolated development instance."
+    } else {
+        "Download verified updates in the background. Choose Restart to update when you can pause audio."
+    }
+}
 
 impl UpdatesUi {
     pub fn is_busy(&self) -> bool {
@@ -109,11 +132,13 @@ impl UpdatesUi {
     pub fn cancel_for_quit(&mut self) -> bool {
         match self.job {
             Some(Job::Install(_)) => false,
-            Some(Job::Check(..) | Job::Download(_)) => {
+            Some(Job::Check(..) | Job::Download(_) | Job::Restore(_)) => {
                 self.cancel.store(true, Ordering::Release);
                 // The worker reports to a dropped receiver and ends.
                 self.job = None;
-                self.message = "Update check or download cancelled because VineMix is quitting.".into();
+                if self.download.is_none() {
+                    self.message = "Update check or download cancelled because VineMix is quitting.".into();
+                }
                 if self.automatic_enabled == Some(true) && self.next_automatic.is_none() {
                     // A quit that is later cancelled keeps automatic checks alive.
                     self.next_automatic = Some(Instant::now() + RETRY);
@@ -133,17 +158,86 @@ impl UpdatesUi {
         self.preview = preview;
     }
 
+    pub fn begin_session(&mut self, ctx: &egui::Context, foreground: bool, special: bool) {
+        self.cold_start = foreground;
+        self.suspended = special;
+        if self.preview || special || vinemix_platform::development_instance().is_some() {
+            return;
+        }
+        self.tidy_pending = true;
+        let root = updates_root();
+        self.last_check = read_stamp(&root).map(|stamp| stamp.format());
+        if cache::exists(&root) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let result = vinemix_update::Trust::production().and_then(|trust| cache::restore(&root, &trust, vinemix_platform::release::VERSION));
+                if result.is_err() {
+                    cache::forget(&root);
+                }
+                let _ = tx.send(result);
+                repaint.request_repaint();
+            });
+            self.job = Some(Job::Restore(rx));
+        }
+    }
+
+    /// Runs `tidy` once in a session that `begin_session` found ordinary: not
+    /// a preview, a development instance, or a start that is still proving
+    /// an update healthy or reporting a rollback. It waits for the engine
+    /// and for the saved download to be checked.
+    fn tidy_when_healthy(&mut self, engine_ready: bool, tidy: impl FnOnce()) {
+        if self.tidy_pending && engine_ready && !matches!(self.job, Some(Job::Restore(_))) {
+            self.tidy_pending = false;
+            tidy();
+        }
+    }
+
+    pub fn checking(&self) -> bool {
+        matches!(self.job, Some(Job::Check(..)))
+    }
+
+    pub fn ready_version(&self) -> Option<&str> {
+        self.download.as_ref()?;
+        self.offer.as_ref().map(|o| o.manifest.version.as_str())
+    }
+
     /// Opening the window starts a check (`OpenUpdates` -> `CheckAsync`).
     pub fn open(&mut self, ctx: &egui::Context) {
-        self.start_check(ctx, false);
+        if self.offer.is_none() && (self.message == IDLE_MESSAGE || self.preview) {
+            self.start_check(ctx, false);
+        }
     }
 
     fn installing(&self) -> bool {
         matches!(self.job, Some(Job::Install(_)))
     }
 
-    /// The preference changed in Settings or here.
+    /// Sets the automatic-download preference (Settings or this window).
+    /// Turning it on also turns automatic checks on. Turning it off stops
+    /// only a background download and leaves the checks as they are.
+    pub fn set_automatic_downloads(&mut self, mixer: &mut crate::mixer::MixerState, value: bool) {
+        let checked_before = mixer.automatically_check_for_updates();
+        mixer.set_automatically_download_updates(value);
+        if !checked_before && mixer.automatically_check_for_updates() {
+            self.preference_changed(true);
+        } else if !value {
+            if self.automatic_download_job {
+                self.cancel.store(true, Ordering::Release);
+            }
+        } else if self.automatic_enabled == Some(true) && !self.preview {
+            // Checks were already on: look again shortly, so a release that
+            // is already known is downloaded without waiting a day.
+            self.respect_stamp = false;
+            self.next_automatic = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    /// The automatic-check preference changed in Settings or here.
     pub fn preference_changed(&mut self, enabled: bool) {
+        if !enabled && (self.automatic_download_job || matches!(self.job, Some(Job::Check(_, true)))) {
+            self.cancel.store(true, Ordering::Release);
+        }
         self.automatic_enabled = Some(enabled);
         self.show_automatic_result = enabled;
         self.respect_stamp = false;
@@ -194,7 +288,8 @@ impl UpdatesUi {
         self.message = "Downloading and verifying the update… You can keep using your audio.".into();
         self.cancel = Arc::new(AtomicBool::new(false));
         self.progress.0.store(0, Ordering::Release);
-        self.progress.1.store(offer.manifest.installer.size, Ordering::Release);
+        let size = if crate::runtime::standalone() { offer.manifest.standalone.size } else { offer.manifest.installer.size };
+        self.progress.1.store(size, Ordering::Release);
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancel = Arc::clone(&self.cancel);
         let progress = Arc::clone(&self.progress);
@@ -224,7 +319,7 @@ impl UpdatesUi {
         self.job = Some(Job::Download(receiver));
     }
 
-    fn start_install(&mut self, ctx: &egui::Context, link: &Arc<EngineLink>) {
+    pub fn start_install(&mut self, ctx: &egui::Context, link: &Arc<EngineLink>) {
         let Some(download) = self.download.clone() else { return };
         let Some(offer) = self.offer.clone() else { return };
         if self.job.is_some() || self.preview {
@@ -248,18 +343,17 @@ impl UpdatesUi {
 
     /// Polls background work and the automatic schedule every frame.
     pub fn poll(&mut self, ctx: &egui::Context, link: &Arc<EngineLink>) {
-        // `AutomaticUpdateSchedule`: 30 s after startup (deferred until a day
-        // after the last successful check), then daily; 15 minutes after a
-        // failed check; one minute later while a manual operation is busy.
-        let enabled = link.state().automatically_check_for_updates() && vinemix_platform::development_instance().is_none() && !self.preview;
-        if self.automatic_enabled != Some(enabled) {
-            self.automatic_enabled = Some(enabled);
-            self.respect_stamp = enabled;
-            self.next_automatic = enabled.then(|| Instant::now() + Duration::from_secs(30));
+        // Foreground cold starts check immediately. Login-to-tray retains the
+        // daily schedule. A service rate limit also applies across relaunches.
+        let enabled = link.state().automatically_check_for_updates() && vinemix_platform::development_instance().is_none() && !self.preview && !self.suspended;
+        self.schedule(enabled, &updates_root());
+        if self.tidy_pending {
+            let engine_ready = link.state().can_edit();
+            self.tidy_when_healthy(engine_ready, || drop(std::thread::spawn(crate::update::prune::after_healthy_start)));
         }
-        if enabled && self.next_automatic.is_some_and(|t| Instant::now() >= t) {
+        if enabled && !matches!(self.job, Some(Job::Restore(_))) && self.next_automatic.is_some_and(|t| Instant::now() >= t) {
             if std::mem::take(&mut self.respect_stamp) {
-                if let Some(last) = read_stamp() {
+                if let Some(last) = read_stamp(&updates_root()) {
                     let age = (crate::update::model::UtcTime::now().0 - last.0) / 10_000_000;
                     // Future timestamps cannot defer checking after a clock change.
                     if (0..DAILY.as_secs() as i64).contains(&age) {
@@ -277,14 +371,45 @@ impl UpdatesUi {
             }
         }
         if let Some(next) = self.next_automatic {
-            ctx.request_repaint_after(next.saturating_duration_since(Instant::now()).min(Duration::from_secs(60)));
+            if !matches!(self.job, Some(Job::Restore(_))) {
+                ctx.request_repaint_after(next.saturating_duration_since(Instant::now()).min(Duration::from_secs(60)));
+            }
         }
         let Some(job) = self.job.take() else { return };
         match job {
+            Job::Restore(receiver) => match receiver.try_recv() {
+                Ok(Ok((offer, download))) => {
+                    self.message = format!("VineMix {} is ready. Restart to update when you can pause audio.", offer.manifest.version);
+                    self.offer = Some(offer);
+                    self.download = Some(download);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => self.job = Some(Job::Restore(receiver)),
+                _ => ctx.request_repaint(),
+            },
             Job::Check(receiver, automatic) => match receiver.try_recv() {
                 Ok(result) => {
-                    if self.finish_check(result, automatic, enabled) {
-                        write_stamp();
+                    if automatic && (!enabled || self.cancel.load(Ordering::Acquire)) {
+                        self.next_automatic = enabled.then(|| Instant::now() + RETRY);
+                        if self.download.is_none() {
+                            self.message = "Automatic check cancelled.".into();
+                        }
+                        return;
+                    }
+                    let found = matches!(result, Ok(CheckResult::Available(_)));
+                    let previous = self.offer.as_ref().map(|o| o.envelope_sha256.clone());
+                    if matches!(&result, Err(Failure::RateLimited(_))) && crate::update::files::create_private_directory(&updates_root()).is_ok() {
+                        let retry = crate::update::model::UtcTime::now().plus_seconds(RETRY.as_secs() as i64);
+                        let _ = crate::update::files::write_json(&updates_root().join("retry-after.json"), &retry);
+                    }
+                    self.record_check(result, automatic, enabled, &updates_root());
+                    if previous.is_some() && previous.as_ref() != self.offer.as_ref().map(|o| &o.envelope_sha256) {
+                        cache::forget(&updates_root());
+                    }
+                    if found && enabled && link.state().automatically_download_updates() && self.download.is_none() {
+                        self.announcement = None;
+                        self.start_download(ctx);
+                        self.automatic_download_job = true;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.job = Some(Job::Check(receiver, automatic)),
@@ -293,11 +418,21 @@ impl UpdatesUi {
             Job::Download(receiver) => match receiver.try_recv() {
                 Ok(Ok(download)) => {
                     let version = self.offer.as_ref().map(|o| o.manifest.version.clone()).unwrap_or_default();
-                    self.message = format!("VineMix {version} is ready. Install and restart will briefly stop audio, then reopen your saved workspace.");
+                    self.message = format!("VineMix {version} is ready. Restart to update when you can pause audio.");
+                    if let Some(offer) = &self.offer && cache::remember(&updates_root(), offer, &download).is_err() {
+                        self.message.push_str(" This download is available for this session only.");
+                    }
+                    self.announcement = Some((self.message.clone(), false, true));
                     self.download = Some(download);
                 }
                 Ok(Err(Failure::Cancelled)) => self.message = "Download cancelled or timed out. Your current version is still running.".into(),
-                Ok(Err(failure)) => self.message = format!("The update was not installed. {}", failure.message()),
+                Ok(Err(failure)) => {
+                    self.message = format!("Could not download the update. {}", failure.message());
+                    self.announcement = Some((self.message.clone(), true, true));
+                    if self.automatic_download_job && enabled {
+                        self.next_automatic = Some(Instant::now() + RETRY);
+                    }
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.job = Some(Job::Download(receiver)),
                 Err(_) => {}
             },
@@ -307,10 +442,50 @@ impl UpdatesUi {
                     self.message = "Installing the update…".into();
                     self.exit_requested = true;
                 }
-                Ok(Err(error)) => self.message = format!("The update did not finish. {error}"),
+                Ok(Err(error)) => {
+                    self.message = format!("The update did not finish. {error}");
+                    self.announcement = Some((self.message.clone(), true, true));
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => self.job = Some(Job::Install(receiver)),
                 Err(_) => {}
             },
+        }
+        if !matches!(self.job, Some(Job::Download(_))) {
+            self.automatic_download_job = false;
+        }
+    }
+
+    /// Plans the next automatic check when automatic checking starts or
+    /// stops applying.
+    fn schedule(&mut self, enabled: bool, root: &std::path::Path) {
+        if self.automatic_enabled == Some(enabled) {
+            return;
+        }
+        self.automatic_enabled = Some(enabled);
+        // Only the first schedule of a foreground launch checks at once;
+        // checks enabled again later keep the daily cadence.
+        let cold_start = enabled && std::mem::take(&mut self.cold_start);
+        self.respect_stamp = enabled && !cold_start;
+        self.next_automatic = enabled.then(|| Instant::now() + if cold_start { Duration::ZERO } else { Duration::from_secs(30) });
+        if enabled && let Ok(retry) = crate::update::files::read_json::<crate::update::model::UtcTime>(&root.join("retry-after.json"), 256) {
+            let remaining = (retry.0.saturating_sub(crate::update::model::UtcTime::now().0)) / 10_000_000;
+            if (1..=RETRY.as_secs() as i64).contains(&remaining) {
+                self.next_automatic = Some(Instant::now() + Duration::from_secs(remaining as u64));
+                self.respect_stamp = false;
+                self.message = "The update service is busy. VineMix will retry shortly.".into();
+            }
+        }
+    }
+
+    /// Applies a finished check. Only an automatic check that reached GitHub
+    /// records `last-successful-check.txt`: a manual check never moves the
+    /// daily schedule.
+    fn record_check(&mut self, result: Result<CheckResult, Failure>, automatic: bool, enabled: bool, root: &std::path::Path) {
+        if result.is_ok() {
+            self.last_check = Some(crate::update::model::UtcTime::now().format());
+        }
+        if self.finish_check(result, automatic, enabled) {
+            write_stamp(root);
         }
     }
 
@@ -325,7 +500,11 @@ impl UpdatesUi {
                 if self.offer.as_ref().is_none_or(|o| o.envelope_sha256 != offer.envelope_sha256) {
                     self.download = None;
                 }
-                self.message = format!("VineMix {} is available.", offer.manifest.version);
+                self.message = if self.download.is_some() {
+                    format!("VineMix {} is ready. Restart to update when you can pause audio.", offer.manifest.version)
+                } else {
+                    format!("VineMix {} is available.", offer.manifest.version)
+                };
                 self.offer = Some(*offer);
             }
             Ok(CheckResult::UpToDate(message)) => {
@@ -333,6 +512,10 @@ impl UpdatesUi {
                 self.download = None;
                 self.message = message;
             }
+            // A background check that failed or was cancelled says nothing
+            // about the verified download already held: "ready" stays, and
+            // so does the Restart action it describes.
+            Err(_) if automatic && self.download.is_some() => {}
             Err(Failure::Cancelled) => {
                 self.message = if automatic { "Background check cancelled. You can check for updates at any time.".into() } else { "Update check cancelled.".into() };
             }
@@ -341,7 +524,7 @@ impl UpdatesUi {
         if !automatic {
             return false;
         }
-        if available {
+        if available && self.download.is_none() {
             // Shown even with action notifications off; Settings also keeps a
             // marker until the update is handled.
             let version = self.offer.as_ref().map(|o| o.manifest.version.clone()).unwrap_or_default();
@@ -381,6 +564,8 @@ impl UpdatesUi {
         let mut install = false;
         let mut cancel = false;
         let mut toggled = None;
+        let mut toggle_checks = None;
+        let can_set_automatic = !preview && !installing && vinemix_platform::development_instance().is_none();
         let closed = dialog::show(
             ui,
             area,
@@ -389,11 +574,21 @@ impl UpdatesUi {
                 dialog::heading(ui, "Updates");
                 ui.add_space(5.0);
                 dialog::text(ui, &format!("Installed · {}", vinemix_platform::release::DISPLAY_VERSION), 12.0, Weight::Regular, theme::MUTED, None);
+                if let Some(time) = &self.last_check {
+                    dialog::text(ui, &format!("Last successful check · {} UTC", time.split('.').next().unwrap_or(time).replace('T', " ")), 12.0, Weight::Regular, theme::MUTED, None);
+                }
                 ui.add_space(24.0);
                 dialog::text(ui, &message, 14.0, Weight::Regular, theme::TEXT, Some(21.0));
                 if busy {
                     ui.add_space(14.0);
                     dialog::indeterminate(ui);
+                    if matches!(self.job, Some(Job::Download(_))) {
+                        let done = self.progress.0.load(Ordering::Acquire);
+                        let total = self.progress.1.load(Ordering::Acquire);
+                        if let Some(percent) = done.saturating_mul(100).checked_div(total) {
+                            dialog::text(ui, &format!("Downloaded {percent}%"), 12.0, Weight::Regular, theme::MUTED, None);
+                        }
+                    }
                 }
                 if !notes.is_empty() {
                     ui.add_space(22.0);
@@ -410,17 +605,18 @@ impl UpdatesUi {
                 let top = ui.cursor().top();
                 ui.painter().hline(ui.max_rect().x_range(), top + 0.5, egui::Stroke::new(1.0, theme::BORDER));
                 ui.add_space(1.0 + 16.0);
-                let automatic = link.state().automatically_check_for_updates();
-                if widgets::checkbox(ui, automatic, "Check automatically", !installing)
-                    .tip("Check automatically\nChecks daily. You choose when to download and install.")
-                    .clicked()
-                {
+                let checks = link.state().automatically_check_for_updates();
+                if widgets::checkbox(ui, checks, "Check automatically", can_set_automatic).tip("Check automatically\nChecks at startup and daily while running.").clicked() {
+                    toggle_checks = Some(!checks);
+                }
+                let automatic = link.state().automatically_download_updates();
+                if widgets::checkbox(ui, automatic, "Automatically download updates", can_set_automatic).clicked() {
                     toggled = Some(!automatic);
                 }
                 ui.add_space(2.0);
                 let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 0.0), egui::Sense::hover());
                 let mut explanation = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(row.min + Vec2::new(25.0, 0.0), ui.max_rect().right_bottom())));
-                dialog::text(&mut explanation, "Checks daily. You choose when to download and install.", 12.0, Weight::Regular, theme::MUTED, None);
+                dialog::text(&mut explanation, automatic_help(), 12.0, Weight::Regular, theme::MUTED, None);
                 ui.advance_cursor_after_rect(explanation.min_rect());
             },
             |ui| {
@@ -431,7 +627,7 @@ impl UpdatesUi {
                         .clicked();
                 }
                 if !busy && downloaded {
-                    install |= dialog::button(ui, "Install and restart", true, !preview, 13.0, 34.0)
+                    install |= dialog::button(ui, "Restart to update", true, can_set_automatic && link.state().can_restart_engine(), 13.0, 34.0)
                         .tip("Save your workspace, briefly stop audio, install the verified update and reopen VineMix.")
                         .clicked();
                 }
@@ -444,6 +640,9 @@ impl UpdatesUi {
             },
         );
         if let Some(value) = toggled {
+            self.set_automatic_downloads(&mut link.state(), value);
+        }
+        if let Some(value) = toggle_checks {
             link.state().set_automatically_check_for_updates(value);
             self.preference_changed(value);
         }
@@ -463,7 +662,9 @@ impl UpdatesUi {
             dialog::invalidate(&ctx, "updates");
         }
         if closed && !installing {
-            self.cancel.store(true, Ordering::Release);
+            if matches!(self.job, Some(Job::Check(_, false))) || (matches!(self.job, Some(Job::Download(_))) && !self.automatic_download_job) {
+                self.cancel.store(true, Ordering::Release);
+            }
             return true;
         }
         false
@@ -485,7 +686,8 @@ mod tests {
 
     fn offer(version: &str) -> Offer {
         let key = TestKey::generate().unwrap();
-        let payload = manifest_payload(version, "9.1.0.0", (1234, &"ab".repeat(32)), (5678, &"cd".repeat(32)));
+        let numeric = format!("{}.0", version.trim_end_matches("-beta"));
+        let payload = manifest_payload(version, &numeric, (1234, &"ab".repeat(32)), (5678, &"cd".repeat(32)));
         let envelope = key.envelope("test", &payload).unwrap();
         key.trust("test").verify(&envelope, version, vinemix_update::Compatibility::current()).unwrap()
     }
@@ -516,10 +718,105 @@ mod tests {
         assert!(updates.announcement.is_none());
     }
 
+    /// N-24b: an automatic check that fails or is cancelled while a verified
+    /// download is held (offline, say) leaves "ready to install" showing.
+    #[test]
+    fn a_failed_background_check_keeps_the_ready_message() {
+        let mut updates = UpdatesUi::default();
+        let release = offer("9.1.0-beta");
+        updates.finish_check(Ok(CheckResult::Available(Box::new(release.clone()))), true, true);
+        updates.download = Some(Downloaded { file: "fixture".into(), staging: "fixture".into(), asset: release.manifest.installer });
+        updates.message = "VineMix 9.1.0-beta is ready. Restart to update when you can pause audio.".into();
+        for failure in [Failure::Unavailable("offline".into()), Failure::Cancelled] {
+            assert!(!updates.finish_check(Err(failure), true, true));
+            assert!(updates.message.contains("is ready"), "{}", updates.message);
+            assert_eq!(updates.ready_version(), Some("9.1.0-beta"));
+        }
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        updates.job = Some(Job::Check(receiver, true));
+        assert!(updates.cancel_for_quit());
+        assert!(updates.message.contains("is ready"), "{}", updates.message);
+        // A check the user asked for still reports its own failure.
+        updates.finish_check(Err(Failure::Unavailable("offline".into())), false, true);
+        assert!(updates.message.contains("Could not check"), "{}", updates.message);
+    }
+
+    #[test]
+    fn header_action_appears_only_after_verification_and_clears_on_a_new_offer() {
+        use crate::ui::app::tests::AppHarness;
+        let mut harness = AppHarness::new(900.0, 580.0, 1.5);
+        let updates = &mut harness.app.updates;
+        let release = offer("9.1.0-beta");
+        updates.finish_check(Ok(CheckResult::Available(Box::new(release.clone()))), false, false);
+        assert!(updates.ready_version().is_none());
+        updates.download = Some(Downloaded { file: "fixture".into(), staging: "fixture".into(), asset: release.manifest.installer });
+        harness.frame();
+        let button = harness.rect_of(Id::unique("restart-to-update")).expect("verified package header button");
+        assert!(button.left() > 900.0 / 2.0 + 61.0);
+        assert!(button.right() < 900.0 - 3.0 * 34.0 - 78.0 - 34.0);
+        harness.app.updates.finish_check(Ok(CheckResult::Available(Box::new(offer("9.2.0-beta")))), false, false);
+        assert!(harness.app.updates.ready_version().is_none());
+    }
+
+    fn scratch_root(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("vinemix-updates-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
     #[test]
     fn manual_checks_never_record_the_daily_stamp() {
+        let root = scratch_root("stamp");
         let mut updates = UpdatesUi::default();
-        assert!(!updates.finish_check(Ok(CheckResult::UpToDate("Up to date.".into())), false, true));
+        updates.record_check(Ok(CheckResult::UpToDate("Up to date.".into())), false, true, &root);
+        assert!(updates.announcement.is_none());
+        assert!(updates.last_check.is_some(), "the window still shows when it last checked");
+        assert!(read_stamp(&root).is_none(), "a manual check leaves the daily schedule alone");
+        updates.record_check(Err(Failure::Unavailable("offline".into())), true, true, &root);
+        assert!(read_stamp(&root).is_none(), "a failed automatic check is retried, not counted");
+        updates.record_check(Ok(CheckResult::UpToDate("Up to date.".into())), true, true, &root);
+        assert!(read_stamp(&root).is_some(), "an automatic check that reached GitHub counts for the day");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// AUD-07: only the first schedule of a foreground launch checks at once.
+    #[test]
+    fn cold_start_timing_is_used_once() {
+        let root = scratch_root("schedule");
+        let mut updates = UpdatesUi { cold_start: true, ..Default::default() };
+        updates.schedule(true, &root);
+        assert!(updates.next_automatic.is_some_and(|at| at <= Instant::now()), "a foreground launch checks at once");
+        assert!(!updates.respect_stamp);
+        updates.schedule(false, &root);
+        assert!(updates.next_automatic.is_none());
+        updates.schedule(true, &root);
+        assert!(updates.respect_stamp, "enabled again later: the daily stamp is honoured");
+        assert!(updates.next_automatic.is_some_and(|at| at > Instant::now() + Duration::from_secs(20)));
+    }
+
+    /// AUD-01: the download preference is not the check preference.
+    #[test]
+    fn unticking_automatic_downloads_keeps_automatic_checks() {
+        let mut mixer = crate::mixer::MixerState::new(true);
+        let mut updates = UpdatesUi::default();
+        updates.set_automatic_downloads(&mut mixer, true);
+        assert!(mixer.automatically_check_for_updates() && mixer.automatically_download_updates());
+        assert!(updates.announcement.take().unwrap().0.contains("checks are on"), "ticking it turned the checks on");
+        assert_eq!(updates.automatic_enabled, Some(true));
+        // A background download is running when the box is unticked.
+        let scheduled = Instant::now() + DAILY;
+        updates.next_automatic = Some(scheduled);
+        updates.automatic_download_job = true;
+        let cancel = Arc::clone(&updates.cancel);
+        updates.set_automatic_downloads(&mut mixer, false);
+        assert!(mixer.automatically_check_for_updates() && !mixer.automatically_download_updates());
+        assert_eq!(updates.automatic_enabled, Some(true));
+        assert_eq!(updates.next_automatic, Some(scheduled), "the daily check stays scheduled");
+        assert!(updates.announcement.is_none(), "nothing claims the checks were turned off");
+        assert!(cancel.load(Ordering::Acquire), "the background download stops");
+        // Ticked again with checks already on: a check follows shortly.
+        updates.set_automatic_downloads(&mut mixer, true);
+        assert!(updates.next_automatic.is_some_and(|at| at < Instant::now() + Duration::from_secs(5)));
         assert!(updates.announcement.is_none());
     }
 
@@ -560,6 +857,29 @@ mod tests {
         updates.cancel = Arc::new(AtomicBool::new(false));
         assert!(old.load(Ordering::Acquire));
         assert!(!updates.cancel.load(Ordering::Acquire));
+    }
+
+    /// AUD-04: old update files are tidied once, and only in a session that
+    /// started ordinarily and has its engine.
+    #[test]
+    fn housekeeping_runs_once_after_a_healthy_start() {
+        let runs = std::cell::Cell::new(0);
+        let tidy = || runs.set(runs.get() + 1);
+        let mut updates = UpdatesUi::default();
+        updates.tidy_when_healthy(true, tidy);
+        assert_eq!(runs.get(), 0, "a preview, development or recovery session never arms it");
+
+        updates.tidy_pending = true;
+        updates.tidy_when_healthy(false, tidy);
+        assert_eq!(runs.get(), 0, "not before the engine is connected");
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        updates.job = Some(Job::Restore(receiver));
+        updates.tidy_when_healthy(true, tidy);
+        assert_eq!(runs.get(), 0, "not while the saved download is being checked");
+        updates.job = None;
+        updates.tidy_when_healthy(true, tidy);
+        updates.tidy_when_healthy(true, tidy);
+        assert_eq!(runs.get(), 1);
     }
 
     #[test]

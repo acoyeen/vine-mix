@@ -11,6 +11,7 @@
 //! these limits are invisible to it.
 
 use serde_json::{json, Value};
+use vinemix_ipc::{command, error_code, field, interest as interest_field, part};
 use vinemix_model::config::{read_revision, Configuration};
 use vinemix_model::json as model_json;
 use vinemix_model::limits::{MAXIMUM_CONTROL_MESSAGE_BYTES, MAXIMUM_CONTROL_RESPONSE_BYTES};
@@ -23,64 +24,69 @@ fn error_text(error: &EngineError) -> String {
 
 /// Dispatches one already-framed request.
 pub fn handle(engine: &Engine, request: &Value) -> Value {
-    let mut response = json!({"protocolVersion": 1, "requestId": "", "ok": true});
+    let mut response = json!({field::PROTOCOL_VERSION: vinemix_ipc::VERSION, field::REQUEST_ID: "", field::OK: true});
     let result = (|| -> Result<(), EngineError> {
         let Some(object) = request.as_object() else {
             return Err(EngineError::Message("A control request must be a JSON object.".into()));
         };
-        response["requestId"] = object.get("requestId").cloned().unwrap_or_else(|| json!(""));
-        let protocol = model_json::at(request, "protocolVersion")?;
-        if !model_json::is_integer(protocol) || protocol.as_i64() != Some(1) {
+        response[field::REQUEST_ID] = object.get(field::REQUEST_ID).cloned().unwrap_or_else(|| json!(""));
+        let protocol = model_json::at(request, field::PROTOCOL_VERSION)?;
+        if !model_json::is_integer(protocol) || protocol.as_i64() != Some(vinemix_ipc::VERSION) {
             return Err(EngineError::Message("Unsupported control protocol version.".into()));
         }
-        let command = model_json::get_string(model_json::at(request, "command")?)?;
+        let command = model_json::get_string(model_json::at(request, field::COMMAND)?)?;
         // Optional and additive: the snapshot parts this client already has.
-        let known = object.get("known");
+        let known = object.get(field::KNOWN);
         let token = |part: &str| known.and_then(|k| k.get(part)).and_then(Value::as_str);
-        let known = Known { configuration: token("configuration"), inventory: token("inventory") };
+        let known = Known { configuration: token(part::CONFIGURATION), inventory: token(part::INVENTORY) };
         // Optional and additive: what this client is currently showing.
-        let interest = object.get("interest");
+        let interest = object.get(field::INTEREST);
         let spectrum: Option<Vec<&str>> = interest
-            .and_then(|i| i.get("spectrum"))
+            .and_then(|i| i.get(interest_field::SPECTRUM))
             .and_then(Value::as_array)
             .map(|ids| ids.iter().filter_map(Value::as_str).collect());
         let interest = Interest {
             spectrum: spectrum.as_deref(),
-            applications: interest.and_then(|i| i.get("applications")).and_then(Value::as_bool),
+            applications: interest.and_then(|i| i.get(interest_field::APPLICATIONS)).and_then(Value::as_bool),
         };
         match command.as_str() {
-            "snapshot" => response["snapshot"] = engine.snapshot_for(known, interest),
-            "configure" => {
-                let configuration = Configuration::from_json(model_json::at(request, "configuration")?)?;
-                let expected = read_revision(model_json::at(request, "expectedRevision")?)?;
+            command::SNAPSHOT => response[field::SNAPSHOT] = engine.snapshot_for(known, interest),
+            command::CONFIGURE => {
+                let configuration = Configuration::from_json(model_json::at(request, field::CONFIGURATION)?)?;
+                let expected = read_revision(model_json::at(request, field::EXPECTED_REVISION)?)?;
                 // Optional and additive: `false` applies without writing the
                 // settings file (a control is still being dragged).
-                let persist = object.get("persist").and_then(Value::as_bool).unwrap_or(true);
+                let persist = object.get(field::PERSIST).and_then(Value::as_bool).unwrap_or(true);
                 engine.configure(configuration, expected, persist)?;
-                response["snapshot"] = engine.snapshot_for(known, interest);
+                response[field::SNAPSHOT] = engine.snapshot_for(known, interest);
             }
-            "retry" => {
+            command::RETRY => {
                 engine.retry();
-                response["snapshot"] = engine.snapshot_for(known, interest);
+                response[field::SNAPSHOT] = engine.snapshot_for(known, interest);
             }
-            "recoveryRetry" | "restoreBackup" | "startFresh" => {
-                engine.recover(if command == "recoveryRetry" { "retry" } else { &command })?;
-                response["snapshot"] = engine.snapshot_for(known, interest);
+            command::RECOVERY_RETRY | command::RESTORE_BACKUP | command::START_FRESH => {
+                engine.recover(if command == command::RECOVERY_RETRY { "retry" } else { &command })?;
+                response[field::SNAPSHOT] = engine.snapshot_for(known, interest);
             }
-            "shutdown" => {
-                engine.flush()?;
-                response["message"] = json!("Audio engine stopped.");
+            command::SHUTDOWN => {
+                // The engine stops whatever happens to the save: a client
+                // that is refused only waits and then ends the process.
+                // Stopping tries the save once more and logs a failure.
+                if let Err(error) = engine.flush() {
+                    response[field::SAVE_ERROR] = json!(error_text(&error));
+                }
+                response[field::MESSAGE] = json!("Audio engine stopped.");
             }
             _ => return Err(EngineError::Message("Unknown control command.".into())),
         }
         Ok(())
     })();
     if let Err(error) = result {
-        response["ok"] = json!(false);
-        response["error"] = json!(error_text(&error));
+        response[field::OK] = json!(false);
+        response[field::ERROR] = json!(error_text(&error));
         match error {
-            EngineError::Conflict => response["errorCode"] = json!("revision_conflict"),
-            EngineError::SettingsWrite(_) => response["errorCode"] = json!("settings_write_failed"),
+            EngineError::Conflict => response[field::ERROR_CODE] = json!(error_code::REVISION_CONFLICT),
+            EngineError::SettingsWrite(_) => response[field::ERROR_CODE] = json!(error_code::SETTINGS_WRITE_FAILED),
             EngineError::Message(_) => {}
         }
     }
@@ -94,11 +100,11 @@ pub fn respond(engine: &Engine, line: &[u8]) -> (String, bool) {
     match model_json::parse(line) {
         Ok(request) => {
             let response = handle(engine, &request);
-            let shutdown = response["ok"] == json!(true) && request.get("command").and_then(Value::as_str) == Some("shutdown");
-            (encode_response(&response, request.get("lengthPrefixedResponse").and_then(Value::as_bool) == Some(true)), shutdown)
+            let shutdown = response[field::OK] == json!(true) && request.get(field::COMMAND).and_then(Value::as_str) == Some(command::SHUTDOWN);
+            (encode_response(&response, request.get(field::LENGTH_PREFIXED_RESPONSE).and_then(Value::as_bool) == Some(true)), shutdown)
         }
         Err(error) => {
-            let response = json!({"protocolVersion": 1, "requestId": "", "ok": false, "error": error.to_string()});
+            let response = json!({field::PROTOCOL_VERSION: vinemix_ipc::VERSION, field::REQUEST_ID: "", field::OK: false, field::ERROR: error.to_string()});
             (model_json::dump(&response) + "\n", false)
         }
     }
@@ -110,9 +116,9 @@ fn encode_response(response: &Value, length_framing: bool) -> String {
     let mut body = model_json::dump(response);
     if body.len() > MAXIMUM_CONTROL_RESPONSE_BYTES {
         return model_json::dump(&json!({
-            "protocolVersion": 1, "requestId": response.get("requestId"),
-            "ok": false, "errorCode": "snapshot_too_large",
-            "error": "This audio inventory exceeds the supported 16 MiB snapshot limit."
+            field::PROTOCOL_VERSION: vinemix_ipc::VERSION, field::REQUEST_ID: response.get(field::REQUEST_ID),
+            field::OK: false, field::ERROR_CODE: error_code::SNAPSHOT_TOO_LARGE,
+            field::ERROR: "This audio inventory exceeds the supported 16 MiB snapshot limit."
         })) + "\n";
     }
     if length_framing && body.len() > MAXIMUM_CONTROL_MESSAGE_BYTES {
@@ -172,7 +178,7 @@ mod pipe {
     use vinemix_wasapi::win::Event;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
         WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -213,6 +219,13 @@ mod pipe {
             // The desktop's slowest polling interval is one second.
             Self { idle: Duration::from_secs(10), request: Duration::from_secs(5), response: Duration::from_secs(5) }
         }
+    }
+
+    /// Whether an overlapped call was accepted and will complete later. Read
+    /// from the error the call returned: the thread's last-error value can
+    /// have been replaced by the time it is looked at.
+    fn is_pending(error: &windows::core::Error) -> bool {
+        error.code() == ERROR_IO_PENDING.to_hresult()
     }
 
     /// Waits for an overlapped operation, cancelling it when the engine stops
@@ -257,8 +270,7 @@ mod pipe {
         // SAFETY: the buffer and OVERLAPPED outlive the operation (we wait).
         match unsafe { ReadFile(pipe, Some(buffer), Some(&mut count), Some(&mut operation)) } {
             Ok(()) => Some(count),
-            // SAFETY: trivial Win32 call.
-            Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => complete(pipe, &mut operation, engine, event, Some(deadline)),
+            Err(error) if is_pending(&error) => complete(pipe, &mut operation, engine, event, Some(deadline)),
             Err(_) => None,
         }
     }
@@ -274,8 +286,7 @@ mod pipe {
             let written = match unsafe { WriteFile(pipe, Some(&text[offset..offset + requested]), Some(&mut count), Some(&mut operation)) }
             {
                 Ok(()) => Some(count),
-                // SAFETY: trivial Win32 call.
-                Err(_) if unsafe { GetLastError() } == ERROR_IO_PENDING => complete(pipe, &mut operation, engine, event, Some(deadline)),
+                Err(error) if is_pending(&error) => complete(pipe, &mut operation, engine, event, Some(deadline)),
                 Err(_) => None,
             };
             match written {
@@ -339,19 +350,15 @@ mod pipe {
             event.reset();
             let mut operation = OVERLAPPED { hEvent: event.handle(), ..Default::default() };
             // SAFETY: OVERLAPPED outlives the operation (we wait or cancel).
-            let connected = unsafe { ConnectNamedPipe(pipe.0, Some(&mut operation)) }.is_ok();
-            if !connected {
-                // SAFETY: trivial Win32 call.
-                let error = unsafe { GetLastError() };
-                if error != ERROR_PIPE_CONNECTED
-                    && !(error == ERROR_IO_PENDING && complete(pipe.0, &mut operation, engine, &event, None).is_some())
-                {
-                    if engine.stopping() { break; }
-                    // A client may connect and close before ConnectNamedPipe runs.
-                    // SAFETY: owned pipe, no pending I/O after complete returns.
-                    unsafe { let _ = DisconnectNamedPipe(pipe.0); }
-                    continue;
-                }
+            if let Err(error) = unsafe { ConnectNamedPipe(pipe.0, Some(&mut operation)) }
+                && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+                && !(is_pending(&error) && complete(pipe.0, &mut operation, engine, &event, None).is_some())
+            {
+                if engine.stopping() { break; }
+                // A client may connect and close before ConnectNamedPipe runs.
+                // SAFETY: owned pipe, no pending I/O after complete returns.
+                unsafe { let _ = DisconnectNamedPipe(pipe.0); }
+                continue;
             }
             let mut pending: Vec<u8> = Vec::with_capacity(8192);
             let mut buffer = [0u8; 8192];
@@ -399,5 +406,25 @@ mod pipe {
             engine.flush_logged();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::Foundation::{SetLastError, ERROR_BROKEN_PIPE, ERROR_SUCCESS};
+
+        /// AUD-16: the answer comes from the returned error, whatever the
+        /// thread's last-error value has become since.
+        #[test]
+        fn a_pending_operation_is_recognised_from_the_returned_error() {
+            let pending = windows::core::Error::from_hresult(ERROR_IO_PENDING.to_hresult());
+            let broken = windows::core::Error::from_hresult(ERROR_BROKEN_PIPE.to_hresult());
+            for last in [ERROR_SUCCESS, ERROR_IO_PENDING] {
+                // SAFETY: sets this thread's last-error value only.
+                unsafe { SetLastError(last) };
+                assert!(is_pending(&pending));
+                assert!(!is_pending(&broken));
+            }
+        }
     }
 }

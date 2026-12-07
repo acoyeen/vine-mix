@@ -249,3 +249,41 @@ fn edits_halfway_through_an_eq_fade_keep_the_audible_branch() {
         assert_eq!(effect.target_eq[..effect.target_eq_count], final_plan.nodes[1].eq);
     }
 }
+
+/// N-20: a non-finite value that reaches the ducking envelope must not stay
+/// there. A NaN detector fails every threshold comparison, so the node would
+/// never duck again; a NaN gain would silence it until the next reset.
+#[test]
+fn a_non_finite_ducking_envelope_recovers() {
+    let mut trigger = GraphEdge::audio("s", "mic", "duck");
+    trigger.kind = "sidechain".into();
+    let graph = AudioGraph {
+        nodes: vec![node("mic", "microphone"), node("duck", "ducking"), node("out", "output")],
+        edges: vec![GraphEdge::audio("a", "mic", "duck"), trigger, GraphEdge::audio("b", "duck", "out")],
+        ..AudioGraph::default()
+    };
+    let plan = compile_graph(&graph).unwrap();
+    let mut processor = GraphProcessor::new();
+    processor.prepare(&plan);
+    for _ in 0..4 {
+        run(&mut processor, &plan, &constant(0.5));
+    }
+    assert!(processor.effects[1].ducking_active, "a loud trigger ducks");
+    processor.effects[1].ducking_detector = f64::NAN;
+    processor.effects[1].ducking_gain = f64::NAN;
+    run(&mut processor, &plan, &constant(0.0));
+    assert!(processor.effects[1].ducking_detector.is_finite());
+    assert!(processor.effects[1].ducking_gain.is_finite());
+    assert!(processor.output(2).iter().all(|f| f.left.is_finite() && f.right.is_finite()));
+    // Silence releases the envelope, and the next loud trigger ducks again.
+    for _ in 0..400 {
+        run(&mut processor, &plan, &constant(0.0));
+    }
+    assert!(!processor.effects[1].ducking_active);
+    for _ in 0..4 {
+        run(&mut processor, &plan, &constant(0.5));
+    }
+    assert!(processor.effects[1].ducking_active, "the node ducks again");
+    assert!(processor.effects[1].ducking_gain < 1.0);
+    assert!(processor.output(2).iter().any(|f| f.left != 0.0), "and still passes the programme");
+}

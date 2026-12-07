@@ -199,6 +199,20 @@ pub fn quote_argument(value: &str) -> String {
     quoted
 }
 
+/// The current-directory argument of `CreateProcessW`. With no directory
+/// given it is null, which means the caller's own: an empty string is not a
+/// directory and fails the launch.
+fn directory_argument(directory: &[u16]) -> PCWSTR {
+    if directory.first().is_none_or(|&unit| unit == 0) { PCWSTR::null() } else { PCWSTR(directory.as_ptr()) }
+}
+
+/// Zeroed storage of at least `bytes` for a process attribute list. The
+/// list holds pointers, so it is allocated as pointer-sized words: a byte
+/// buffer is not promised that alignment.
+fn attribute_list_storage(bytes: usize) -> Vec<usize> {
+    vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())]
+}
+
 /// Starts `executable` without a console window.
 pub fn launch(executable: &Path, arguments: &[String], working_directory: &Path) -> Result<Process, String> {
     let mut command = quote_argument(&executable.to_string_lossy());
@@ -224,7 +238,7 @@ pub fn launch(executable: &Path, arguments: &[String], working_directory: &Path)
             false,
             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
             None,
-            PCWSTR(directory.as_ptr()),
+            directory_argument(&directory),
             &startup,
             &mut information,
         )
@@ -234,11 +248,30 @@ pub fn launch(executable: &Path, arguments: &[String], working_directory: &Path)
     Ok(Process { handle: OwnedHandle(information.hProcess), pid: information.dwProcessId })
 }
 
+/// How long an update-recovery launch waits for the desktop shell. Windows
+/// can run a RunOnce command at sign-in before Explorer has made its window.
+pub const SHELL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks `probe` until it answers or `wait` has passed; always at least once.
+fn await_value<T>(wait: std::time::Duration, interval: std::time::Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(value) = probe() {
+            return Some(value);
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        std::thread::sleep(interval.min(remaining));
+    }
+}
+
 /// Relaunches with `--standalone-context` as a child of the desktop shell
 /// (`StandaloneLaunch.StartProcess`), so this process and its engine inherit
 /// the ordinary per-user file-system view instead of an inherited AppData
-/// redirection.
-pub fn relaunch_from_shell(executable: &Path, arguments: &[String], working_directory: &Path) -> Result<(), String> {
+/// redirection. A missing shell window is looked for again for `shell_wait`.
+pub fn relaunch_from_shell(executable: &Path, arguments: &[String], working_directory: &Path, shell_wait: std::time::Duration) -> Result<(), String> {
     use windows::Win32::System::Threading::{
         DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROCESS_CREATE_PROCESS, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTUPINFOEXW,
@@ -253,11 +286,12 @@ pub fn relaunch_from_shell(executable: &Path, arguments: &[String], working_dire
     if command.encode_utf16().count() >= 32767 {
         return Err("The launch arguments are too long.".into());
     }
-    // SAFETY: plain query of the desktop shell window.
-    let shell = unsafe { GetShellWindow() };
-    if shell.0.is_null() {
-        return Err("The Windows desktop shell is not available.".into());
-    }
+    let shell = await_value(shell_wait, std::time::Duration::from_millis(250), || {
+        // SAFETY: plain query of the desktop shell window.
+        let shell = unsafe { GetShellWindow() };
+        (!shell.0.is_null()).then_some(shell)
+    })
+    .ok_or("The Windows desktop shell is not available.")?;
     let mut shell_pid = 0u32;
     // SAFETY: valid window and out pointer.
     if unsafe { GetWindowThreadProcessId(shell, Some(&mut shell_pid)) } == 0 {
@@ -274,7 +308,7 @@ pub fn relaunch_from_shell(executable: &Path, arguments: &[String], working_dire
     if size == 0 {
         return Err("The launch attributes could not be prepared.".into());
     }
-    let mut buffer = vec![0u8; size];
+    let mut buffer = attribute_list_storage(size);
     let list = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
     // SAFETY: buffer sized as requested.
     unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }.map_err(|e| e.message())?;
@@ -310,7 +344,7 @@ pub fn relaunch_from_shell(executable: &Path, arguments: &[String], working_dire
                 false,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                 None,
-                PCWSTR(directory.as_ptr()),
+                directory_argument(&directory),
                 &startup.StartupInfo,
                 &mut information,
             )
@@ -441,7 +475,7 @@ pub mod run_key {
         }
     }
 
-    fn open() -> Result<Key, String> {
+    fn open_for_write() -> Result<Key, String> {
         let path = wide(RUN);
         let mut key = HKEY::default();
         // SAFETY: valid path; key closed by `Key`.
@@ -452,7 +486,7 @@ pub mod run_key {
                 None,
                 PCWSTR::null(),
                 REG_OPTION_NON_VOLATILE,
-                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                KEY_SET_VALUE,
                 None,
                 &mut key,
                 None,
@@ -464,8 +498,24 @@ pub mod run_key {
         Ok(Key(key))
     }
 
+    /// Opens the key only if it exists, with no more access than asked for:
+    /// looking at the entry must not read as an attempt to change it.
+    fn open_existing(access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Result<Option<Key>, String> {
+        let path = wide(RUN);
+        let mut key = HKEY::default();
+        // SAFETY: valid path and output handle; key closed by `Key`.
+        let status = unsafe { windows::Win32::System::Registry::RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, access, &mut key) };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(format!("Windows registry access failed ({}).", status.0));
+        }
+        Ok(Some(Key(key)))
+    }
+
     pub fn get(name: &str) -> Result<Option<String>, String> {
-        let key = open()?;
+        let Some(key) = open_existing(KEY_QUERY_VALUE)? else { return Ok(None) };
         let name = wide(name);
         let mut kind = REG_VALUE_TYPE::default();
         let mut size = 0u32;
@@ -495,7 +545,7 @@ pub mod run_key {
     }
 
     pub fn set(name: &str, value: &str) -> Result<(), String> {
-        let key = open()?;
+        let key = open_for_write()?;
         let name = wide(name);
         let data: Vec<u8> = wide(value).iter().flat_map(|unit| unit.to_le_bytes()).collect();
         // SAFETY: valid key, name and data.
@@ -507,7 +557,7 @@ pub mod run_key {
     }
 
     pub fn delete(name: &str) -> Result<(), String> {
-        let key = open()?;
+        let Some(key) = open_existing(KEY_SET_VALUE)? else { return Ok(()) };
         let name = wide(name);
         // SAFETY: valid key and name.
         let status = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
@@ -529,13 +579,32 @@ pub mod startup {
         crate::text::eq_ignore_case(command.trim(), &format!("\"{full}\" --background"))
     }
 
+    /// The Run entry for `executable`, in the absolute form `owns` compares
+    /// against. An unknown executable gets no entry.
+    fn command_for(executable: &str) -> Result<String, String> {
+        if executable.trim().is_empty() {
+            return Err("Windows did not report where VineMix is installed.".into());
+        }
+        let full = std::path::absolute(executable).map_err(|error| format!("The VineMix path could not be resolved ({error})."))?;
+        Ok(format!("\"{}\" --background", full.to_string_lossy()))
+    }
+
+    pub fn is_registered() -> Result<bool, String> {
+        if vinemix_platform::checked_development_instance()?.is_some() {
+            return Ok(false);
+        }
+        let executable = vinemix_platform::current_executable();
+        Ok(owns(run_key::get("VineMix")?.as_deref(), &executable) || owns(run_key::get("AudioMixer")?.as_deref(), &executable))
+    }
+
     pub fn set_enabled(enabled: bool) -> Result<(), String> {
-        if vinemix_platform::development_instance().is_some() {
+        if vinemix_platform::checked_development_instance()?.is_some() {
             // Development instances never own the per-user Run entry.
-            return Ok(());
+            return Err("Development instances do not start at Windows sign-in.".into());
         }
         let executable = vinemix_platform::current_executable();
         if enabled {
+            let command = command_for(&executable)?;
             let current = run_key::get("VineMix")?;
             let legacy = run_key::get("AudioMixer")?;
             if legacy.is_some() && !owns(legacy.as_deref(), &executable) {
@@ -544,7 +613,9 @@ pub mod startup {
             if current.is_some() && !owns(current.as_deref(), &executable) {
                 return Err("Start at login belongs to another VineMix copy. Change it from that copy before switching launchers.".into());
             }
-            run_key::set("VineMix", &format!("\"{executable}\" --background"))?;
+            if current.is_none() {
+                run_key::set("VineMix", &command)?;
+            }
         } else if owns(run_key::get("VineMix")?.as_deref(), &executable) {
             run_key::delete("VineMix")?;
         }
@@ -552,6 +623,23 @@ pub mod startup {
             run_key::delete("AudioMixer")?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// N-07: the entry names one absolute path, never an empty one.
+        #[test]
+        fn the_sign_in_entry_names_an_absolute_executable() {
+            assert!(command_for("").is_err());
+            assert!(command_for("  ").is_err());
+            let command = command_for(r"C:\Apps\VineMix\bin\..\VineMix.exe").unwrap();
+            assert_eq!(command, r#""C:\Apps\VineMix\VineMix.exe" --background"#);
+            assert!(owns(Some(&command), r"C:\Apps\VineMix\VineMix.exe"));
+            assert!(owns(Some(&command), r"c:\apps\vinemix\bin\..\VineMix.exe"));
+            assert!(!owns(Some(&command), r"C:\Other\VineMix.exe"));
+        }
     }
 }
 
@@ -601,6 +689,27 @@ pub fn message_box(title: &str, text: &str, kind: MessageKind) {
 /// Whether Windows client-area animations are enabled
 /// (`SystemParameters.ClientAreaAnimation`).
 pub fn client_area_animation() -> bool {
+    // Asked several times a frame, once per node with a problem notice, for
+    // a setting that almost never changes.
+    static RECENT: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut recent = RECENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    recent_or_read(&mut recent, std::time::Instant::now(), read_client_area_animation)
+}
+
+const ANIMATION_SETTING_AGE: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn recent_or_read(recent: &mut Option<(std::time::Instant, bool)>, now: std::time::Instant, read: impl FnOnce() -> bool) -> bool {
+    match *recent {
+        Some((read_at, value)) if now.saturating_duration_since(read_at) < ANIMATION_SETTING_AGE => value,
+        _ => {
+            let value = read();
+            *recent = Some((now, value));
+            value
+        }
+    }
+}
+
+fn read_client_area_animation() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
     let mut enabled = windows::core::BOOL(1);
     // SAFETY: valid out pointer for a BOOL-valued query.
@@ -622,6 +731,95 @@ mod tests {
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(id, random_hex_id());
+    }
+
+    /// AUD-12: update recovery can start at sign-in before the shell has a
+    /// window; the lookup is repeated for a while instead of failing at once.
+    #[test]
+    fn a_late_shell_window_is_found_within_the_wait() {
+        use std::time::Duration;
+        let mut asked = 0;
+        let late = await_value(Duration::from_secs(5), Duration::from_millis(1), || {
+            asked += 1;
+            (asked == 3).then_some(asked)
+        });
+        assert_eq!(late, Some(3));
+        // An ordinary launch does not wait: one look, then the error.
+        let mut asked = 0;
+        assert_eq!(await_value(Duration::ZERO, Duration::from_millis(1), || -> Option<()> { asked += 1; None }), None);
+        assert_eq!(asked, 1);
+        let started = std::time::Instant::now();
+        let mut asked = 0;
+        assert_eq!(await_value(Duration::from_millis(40), Duration::from_millis(5), || -> Option<()> { asked += 1; None }), None);
+        assert!(asked > 1 && started.elapsed() >= Duration::from_millis(40));
+    }
+
+    /// N-27: with no working directory a launch starts in the caller's
+    /// instead of failing on an empty directory name.
+    #[test]
+    fn a_launch_without_a_working_directory_uses_the_callers() {
+        assert!(directory_argument(&wide("")).is_null());
+        assert!(directory_argument(&[]).is_null());
+        let given = wide(r"C:\Example");
+        assert_eq!(directory_argument(&given).0, given.as_ptr());
+        // A console program that prints the computer's name and exits.
+        let command = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("hostname.exe");
+        let process = launch(&command, &[], Path::new("")).unwrap();
+        assert!(process.wait(std::time::Duration::from_secs(20)));
+        assert_eq!(process.exit_code(), Some(0));
+    }
+
+    /// N-27: the process attribute list is given pointer-aligned storage.
+    #[test]
+    fn attribute_list_storage_is_large_enough_and_aligned() {
+        for bytes in [1, 8, 9, 48, 72] {
+            let storage = attribute_list_storage(bytes);
+            assert!(std::mem::size_of_val(&storage[..]) >= bytes && std::mem::size_of_val(&storage[..]) < bytes + std::mem::size_of::<usize>());
+            assert_eq!(storage.as_ptr() as usize % std::mem::align_of::<usize>(), 0);
+        }
+    }
+
+    /// N-18: the Save dialog's use of COM is handed back, so a thread that
+    /// had not initialised COM is left as it was.
+    #[test]
+    fn the_com_apartment_guard_is_balanced() {
+        use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER};
+        let initialised = || {
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            // SAFETY: plain query with valid out pointers.
+            unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.is_ok()
+        };
+        std::thread::spawn(move || {
+            assert!(!initialised());
+            {
+                let _outer = ComApartment::enter();
+                let _inner = ComApartment::enter();
+                assert!(initialised());
+            }
+            assert!(!initialised(), "every successful initialisation was undone");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// AUD-09: many questions in one frame cost one Windows call.
+    #[test]
+    fn the_animation_setting_is_read_once_for_a_burst_of_questions() {
+        let start = std::time::Instant::now();
+        let mut recent = None;
+        let mut reads = 0;
+        for frame in 0..3u32 {
+            for _ in 0..40 {
+                let now = start + std::time::Duration::from_millis(u64::from(frame) * 16);
+                assert!(recent_or_read(&mut recent, now, || {
+                    reads += 1;
+                    true
+                }));
+            }
+        }
+        assert_eq!(reads, 1);
+        // A changed setting is seen once the short-lived answer has aged.
+        assert!(!recent_or_read(&mut recent, start + ANIMATION_SETTING_AGE, || false));
     }
 }
 
@@ -782,15 +980,39 @@ pub mod clipboard {
     }
 }
 
-/// A native Save dialog; returns the chosen path. Existing files are not
-/// offered for overwrite.
+/// This thread's use of COM for as long as the value lives. Every
+/// successful `CoInitializeEx`, including one that found COM already
+/// initialised, owes one `CoUninitialize`.
+struct ComApartment(bool);
+
+impl ComApartment {
+    fn enter() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        // SAFETY: balanced by `drop` when it succeeds. A thread already in
+        // the other threading model is refused and owes nothing.
+        Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pairs with the successful call in `enter`.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// A native Save dialog owned by this thread's active window; returns the
+/// chosen path. Existing files are not offered for overwrite.
 pub fn save_file_dialog(title: &str, file_name: &str, filter_name: &str, pattern: &str) -> Option<PathBuf> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, FOS_NOREADONLYRETURN, FOS_OVERWRITEPROMPT, FOS_STRICTFILETYPES, SIGDN_FILESYSPATH};
+    // Declared first, so it is released after the dialog and its result.
+    let _apartment = ComApartment::enter();
     // SAFETY: COM calls on this thread; strings outlive the calls.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let title = wide(title);
         let name = wide(file_name);
@@ -805,7 +1027,10 @@ pub fn save_file_dialog(title: &str, file_name: &str, filter_name: &str, pattern
         if let Ok(options) = dialog.GetOptions() {
             let _ = dialog.SetOptions((options | FOS_STRICTFILETYPES | FOS_NOREADONLYRETURN) & !FOS_OVERWRITEPROMPT);
         }
-        dialog.Show(None).ok()?;
+        // Owned, the dialog stays above the VineMix window and that window
+        // takes no input until it closes.
+        let owner = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+        dialog.Show((!owner.0.is_null()).then_some(owner)).ok()?;
         let item = dialog.GetResult().ok()?;
         let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let text = path.to_string().ok();

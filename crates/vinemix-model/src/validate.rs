@@ -5,7 +5,7 @@ use crate::config::{Configuration, DeviceBinding};
 use crate::plan::{compile_graph, GraphPlan};
 use crate::ModelError;
 
-fn check_bus_gain(value: f32) -> Result<(), ModelError> {
+pub(crate) fn check_bus_gain(value: f64) -> Result<(), ModelError> {
     if !value.is_finite() || !(-60.0..=12.0).contains(&value) {
         return Err(ModelError::invalid("Volume must be between -60 and +12 dB."));
     }
@@ -48,11 +48,11 @@ pub fn validate_and_compile(config: &Configuration) -> Result<(Validated<'_>, Gr
         return Err(ModelError::invalid("This configuration version is not supported."));
     }
     for source in &config.sources {
-        check_bus_gain(source.a.gain_db)?;
-        check_bus_gain(source.b.gain_db)?;
+        check_bus_gain(f64::from(source.a.gain_db))?;
+        check_bus_gain(f64::from(source.b.gain_db))?;
     }
-    check_bus_gain(config.bus_a.gain_db)?;
-    check_bus_gain(config.bus_b.gain_db)?;
+    check_bus_gain(f64::from(config.bus_a.gain_db))?;
+    check_bus_gain(f64::from(config.bus_b.gain_db))?;
     for device in config.microphones.iter().chain(&config.main_outputs) {
         check_binding(device)?;
     }

@@ -17,7 +17,7 @@ use vinemix_resample::AdaptiveResampler;
 use vinemix_rt::{DriftController, Frame, Monitor, Producer, SAMPLE_RATE};
 use windows::core::{implement, Interface, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_FAIL, E_NOTIMPL, E_POINTER, FILETIME, HWND, LPARAM, NTSTATUS,
+    E_ACCESSDENIED, E_FAIL, E_POINTER, FILETIME, HWND, LPARAM, NTSTATUS,
 };
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Storage::FileSystem::CompareFileTime;
@@ -169,16 +169,25 @@ fn process_table() -> ProcessTable {
 /// Whether `root`'s process tree contains this engine (feedback guard).
 fn contains_mixer_process(root: u32, table: &ProcessTable) -> bool {
     // SAFETY: trivial Win32 call.
-    let mut current = unsafe { GetCurrentProcessId() };
+    let engine = unsafe { GetCurrentProcessId() };
+    ancestry_contains(engine, root, table, parent_predates_child)
+}
+
+/// Whether `root` is `start` or one of its ancestors.
+fn ancestry_contains(start: u32, root: u32, table: &ProcessTable, parent_predates_child: impl Fn(u32, u32) -> bool) -> bool {
+    let mut current = start;
     let mut visited = BTreeSet::new();
     while current != 0 && visited.insert(current) {
         if current == root {
             return true;
         }
-        match table.get(&current) {
-            Some(entry) => current = entry.parent,
-            None => break,
+        let Some(entry) = table.get(&current) else { break };
+        // Toolhelp keeps a numeric parent PID after the parent exits; an
+        // unrelated application that reuses it is not this engine's tree.
+        if entry.parent != 0 && !parent_predates_child(entry.parent, current) {
+            break;
         }
+        current = entry.parent;
     }
     false
 }
@@ -449,6 +458,9 @@ struct Shared {
     serial: AtomicU64,
     stopped: AtomicBool,
     running: AtomicBool,
+    /// Times the mixer ran out of this application's audio while the
+    /// application was playing (see `DeliveryWatch`).
+    underruns: AtomicU64,
 }
 
 impl Shared {
@@ -489,6 +501,7 @@ impl ProcessCaptureWorker {
             serial: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             running: AtomicBool::new(false),
+            underruns: AtomicU64::new(0),
         });
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
@@ -532,7 +545,7 @@ impl ProcessCaptureWorker {
         let mut path = self.shared.lock().path.clone();
         let stats = self.shared.monitor.stats();
         path.queue_ms = self.shared.monitor.size() as f64 * 1000.0 / f64::from(SAMPLE_RATE);
-        path.underruns = stats.underrun_events;
+        path.underruns = self.shared.underruns.load(Ordering::Relaxed);
         path.overruns = stats.overrun_events;
         path
     }
@@ -669,6 +682,7 @@ fn capture(shared: &Shared, producer: &mut Producer, pid: u32, selection: &Proce
     let fade_length = SAMPLE_RATE / 100;
     let mut fade = 0u32;
     let mut suspended = false;
+    let mut delivery = DeliveryWatch::default();
     while !shared.stopped.load(Ordering::Relaxed) {
         let wait = wait_any(&events, 250);
         if matches!(wait, Wait::Signalled(0) | Wait::Signalled(2)) || shared.serial.load(Ordering::Acquire) != selected_serial {
@@ -686,7 +700,9 @@ fn capture(shared: &Shared, producer: &mut Producer, pid: u32, selection: &Proce
             producer.request_clear();
             fade = 0;
             suspended = true;
+            delivery.paused();
         }
+        let mut wakeup_elapsed = (now - last_packet).as_secs_f64().clamp(0.001, 0.25);
         // SAFETY: COM calls on the started capture client.
         let mut packet = unsafe { capture_client.GetNextPacketSize() }.map_err(|e| e.code())?;
         while packet != 0 {
@@ -694,7 +710,6 @@ fn capture(shared: &Shared, producer: &mut Producer, pid: u32, selection: &Proce
             let (mut count, mut flags) = (0u32, 0u32);
             // SAFETY: valid output pointers; released below.
             unsafe { capture_client.GetBuffer(&mut data, &mut count, &mut flags, None, None) }.map_err(|e| e.code())?;
-            let elapsed = (now - last_packet).as_secs_f64().clamp(0.001, 0.25);
             if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
                 // Keep the queued audio and resampler history (see the device
                 // worker); only soften the splice.
@@ -702,7 +717,10 @@ fn capture(shared: &Shared, producer: &mut Producer, pid: u32, selection: &Proce
             }
             last_packet = now;
             suspended = false;
-            let correction = drift.update(producer.size() as f64, f64::from(SAMPLE_RATE) * 0.015, elapsed);
+            if delivery.packet(shared.monitor.stats().underrun_events) {
+                shared.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            let correction = packet_correction(&mut drift, producer.size(), &mut wakeup_elapsed);
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             let mut offset = 0usize;
             while offset < count as usize {
@@ -760,11 +778,52 @@ fn capture(shared: &Shared, producer: &mut Producer, pid: u32, selection: &Proce
     Ok(())
 }
 
+/// Drift correction for one captured packet. A wakeup's time is spent on
+/// its first packet: the others arrived in the same instant and must not
+/// advance the controller again.
+fn packet_correction(drift: &mut DriftController, queued_frames: usize, wakeup_elapsed: &mut f64) -> f64 {
+    drift.update(queued_frames as f64, f64::from(SAMPLE_RATE) * 0.015, std::mem::replace(wakeup_elapsed, 0.0))
+}
+
+/// Tells a glitch from a pause. Windows delivers an application's audio
+/// only while it plays, so the mixer reads an empty queue for as long as
+/// the application is silent and that is not a fault. A read that came up
+/// short between two packets of one continuous delivery is.
+#[derive(Debug, Default)]
+struct DeliveryWatch {
+    delivering: bool,
+    short_reads: u64,
+}
+
+impl DeliveryWatch {
+    /// A packet arrived. `short_reads` is the queue's running count of reads
+    /// that found too little; returns whether one happened mid-delivery.
+    fn packet(&mut self, short_reads: u64) -> bool {
+        let underrun = self.delivering && short_reads > self.short_reads;
+        self.delivering = true;
+        self.short_reads = short_reads;
+        underrun
+    }
+
+    /// No packet for long enough that the application has gone quiet.
+    fn paused(&mut self) {
+        self.delivering = false;
+    }
+}
+
+/// How long to wait before looking again for an application that is not
+/// running. Each look walks the whole process list: promptly at first, for
+/// an application that is just starting, then at a slower pace.
+fn search_delay(misses: u32) -> u32 {
+    if misses < 10 { 1000 } else { 3000 }
+}
+
 fn run(shared: &Shared, mut producer: Producer) {
     let apartment = Apartment::enter();
     let events = [shared.stop_event.handle(), shared.control_event.handle()];
     let delays = [250u32, 1000, 2000, 5000];
     let mut failures = 0usize;
+    let mut misses = 0u32;
     let mut previous_serial = 0u64;
     while !shared.stopped.load(Ordering::Relaxed) {
         let (selection, selected_serial) = {
@@ -773,9 +832,10 @@ fn run(shared: &Shared, mut producer: Producer) {
         };
         if selected_serial != previous_serial {
             failures = 0;
+            misses = 0;
             previous_serial = selected_serial;
         }
-        let mut delay = 1000u32;
+        let delay;
         if selection.executable_path.is_empty() {
             shared.state(selected_serial, "Unassigned", "Choose a running application", 0, "");
             delay = FOREVER;
@@ -795,8 +855,11 @@ fn run(shared: &Shared, mut producer: Producer) {
                         ("Waiting for application", "app_not_found")
                     };
                     shared.state(selected_serial, "Waiting", message, 0, reason);
+                    delay = search_delay(misses);
+                    misses = misses.saturating_add(1);
                 }
                 Some(pid) => {
+                    misses = 0;
                     shared.state(selected_serial, "Opening", "Opening app audio", pid, "");
                     let result = capture(shared, &mut producer, pid, &selection, selected_serial);
                     shared.running.store(false, Ordering::Release);
@@ -836,12 +899,95 @@ fn run(shared: &Shared, mut producer: Producer) {
             break;
         }
     }
-    let _ = E_NOTIMPL;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUD-19: an application that plays nothing delivers nothing, and the
+    /// mixer's empty reads in the meantime are not underruns. A read that
+    /// ran dry while the application was playing is one.
+    #[test]
+    fn a_silent_application_reports_no_underruns() {
+        let (mut producer, mut consumer, monitor) = vinemix_rt::frame_queue(4800);
+        let mut block = [Frame::SILENT; 240];
+        let mut watch = DeliveryWatch::default();
+        let mut underruns = 0;
+        let mut packet = |watch: &mut DeliveryWatch, producer: &mut Producer| {
+            underruns += u32::from(watch.packet(monitor.stats().underrun_events));
+            producer.push(&[Frame::SILENT; 480]);
+            underruns
+        };
+        // Silent from the start: the mixer reads an empty queue for a second.
+        for _ in 0..200 {
+            consumer.pop(&mut block);
+        }
+        assert_eq!(monitor.stats().underrun_events, 200, "the queue itself counts every empty read");
+        assert_eq!(packet(&mut watch, &mut producer), 0, "none of them was a fault");
+        // Playing: packets keep the mixer supplied.
+        for _ in 0..50 {
+            consumer.pop(&mut block);
+            consumer.pop(&mut block);
+            assert_eq!(packet(&mut watch, &mut producer), 0);
+        }
+        // A late packet while playing: the mixer ran dry in between.
+        for _ in 0..5 {
+            consumer.pop(&mut block);
+        }
+        assert_eq!(packet(&mut watch, &mut producer), 1, "one event however many reads it spanned");
+        // The application pauses and later resumes.
+        for _ in 0..400 {
+            consumer.pop(&mut block);
+        }
+        watch.paused();
+        assert_eq!(packet(&mut watch, &mut producer), 1);
+    }
+
+    /// AUD-10: looking for an application that is not running slows down
+    /// instead of walking the process list every second for ever.
+    #[test]
+    fn the_search_for_an_absent_application_backs_off() {
+        assert!((0..10).all(|misses| search_delay(misses) == 1000), "prompt while it may be starting");
+        assert_eq!(search_delay(10), 3000);
+        assert_eq!(search_delay(u32::MAX), 3000);
+    }
+
+    /// N-13a: how many packets a wakeup delivers does not change how far
+    /// the drift controller moves.
+    #[test]
+    fn drift_feedback_advances_once_per_wakeup() {
+        let mut single = DriftController::new();
+        let mut burst = DriftController::new();
+        for _ in 0..2000 {
+            let mut elapsed = 0.01;
+            packet_correction(&mut single, 2400, &mut elapsed);
+            let mut elapsed = 0.01;
+            for _ in 0..4 {
+                packet_correction(&mut burst, 2400, &mut elapsed);
+            }
+        }
+        assert!(single.correction() < 1.0, "the queue is over its target");
+        assert_eq!(burst.correction(), single.correction());
+    }
+
+    /// N-13b: a process that started after the recorded child cannot be its
+    /// parent, whatever its process ID says.
+    #[test]
+    fn the_feedback_guard_stops_at_a_reused_parent_id() {
+        let entry = |parent: u32| ProcessEntry { parent, filename: Vec::new() };
+        // engine (30) <- desktop (20) <- shell (10)
+        let table: ProcessTable = [(30, entry(20)), (20, entry(10)), (10, entry(0))].into_iter().collect();
+        let genuine = |_: u32, _: u32| true;
+        assert!(ancestry_contains(30, 30, &table, genuine));
+        assert!(ancestry_contains(30, 10, &table, genuine));
+        assert!(!ancestry_contains(30, 99, &table, genuine));
+        // PID 20 now belongs to a process younger than the engine.
+        let reused = |parent: u32, _: u32| parent != 20;
+        assert!(!ancestry_contains(30, 20, &table, reused));
+        assert!(!ancestry_contains(30, 10, &table, reused));
+        assert!(ancestry_contains(30, 30, &table, reused));
+    }
 
     #[test]
     fn a_stale_process_lookup_cannot_clear_a_new_assignment() {

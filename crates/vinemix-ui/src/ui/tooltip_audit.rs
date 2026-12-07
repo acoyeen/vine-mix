@@ -416,7 +416,7 @@ fn every_hover_help_text_in_the_application_is_concise() {
         ("settings", "Show minimap\nShows the canvas overview in the bottom-right corner."),
         ("settings search", "Search settings and help\nFinds a setting or the instructions for a control."),
         ("dialog", "Close this window."),
-        ("updates", "Check automatically\nChecks daily. You choose when to download and install."),
+        ("updates", "Check automatically\nChecks at startup and daily while running."),
         ("status", "Preview · no audio engine"),
         ("practice view", "Restore this practice example to its starting state"),
         ("practice meter", "Sample peaks\nLeft · −18.0 dBFS · Right · −12.0 dBFS\nPractice values; no audio is measured."),
