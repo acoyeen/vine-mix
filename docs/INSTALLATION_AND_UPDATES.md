@@ -120,7 +120,7 @@ historical installer hashes do not describe the current package.
 
 ## In-app updates
 
-In the development build, turn on **Settings → Automatically download updates**
+From 0.6.3, turn on **Settings → Automatically download updates**
 to check on a foreground cold start and daily while VineMix is running. This
 option defaults to off. Existing check-only preferences continue to discover
 releases until you opt into downloads. You can also check and download manually

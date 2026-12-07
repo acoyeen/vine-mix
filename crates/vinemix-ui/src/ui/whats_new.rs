@@ -54,7 +54,9 @@ pub const ALL: &[Highlight] = &[
     h("0.6.0", "VineMix moves to Rust", "The desktop, audio engine and standalone launcher now run on Rust. Keep using the same workspace, device assignments and original VineMix shortcut."),
     h("0.6.1", "Device visibility and minimap", "Expand Audio device visibility inside Settings to see the three filters. Hover over the minimap without a popup covering the graph. Click or drag it to navigate."),
     h("0.6.2", "Standalone updates", "Future in-app updates can replace a launcher marked Read-only. VineMix keeps a backup of the previous launcher and checks the new engine before confirming the update."),
-    h("0.6.3", "One denoiser", "The Denoiser always uses RNNoise. Nodes that used SpeexDSP switch to RNNoise and keep their Mix, so their delay becomes 30 ms."),
+    h("0.6.3", "Keep an output out of screen shares", "Turn on Direct on a Listening output to give VineMix sole use of that device. Whole-screen shares and system-audio recorders then miss that copy of the sound. Other apps cannot play to the device while Direct is on."),
+    h("0.6.3", "Updates that download themselves", "Turn on Settings → Automatically download updates. When a verified update is ready, Restart to update appears beside the layout lock. Choose it when you can briefly pause audio."),
+    h("0.6.3", "One denoiser","The Denoiser always uses RNNoise. Nodes that used SpeexDSP switch to RNNoise and keep their Mix, so their delay becomes 30 ms."),
 ];
 
 /// Highlights after `previous` up to `current`.

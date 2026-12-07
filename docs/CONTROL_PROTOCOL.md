@@ -256,7 +256,7 @@ it preserves full node geometry and socket anchors without changing `collapsed`
 or the saved graph. Show minimap is a separately saved interface preference,
 not an audio configuration field.
 
-Node `direct` (unreleased) is an optional boolean that defaults to false and is
+Node `direct` (from 0.6.3) is an optional boolean that defaults to false and is
 meaningful on `output` nodes only. When true, the node's listening device is
 opened with exclusive WASAPI instead of shared playback, so the output is absent
 from other programs' captures. Output nodes that resolve to one device share one
@@ -370,7 +370,7 @@ The original `status.inputs`, `outputs`, sourcePeaks and A/B peaks remain for
 legacy diagnostics. Node telemetry is authoritative. Clipping flags and peaks
 are consumed by snapshots; do not treat polling faster as additional audio.
 
-### Optional request fields in the Rust engine and desktop (unreleased)
+### Optional request fields in the Rust engine and desktop (from 0.6.0)
 
 Added on 10 November 2026 to the Rust engine (`crates/vinemix-engine`) and
 desktop (`crates/vinemix-ui`). They are additive to wire version 1: every

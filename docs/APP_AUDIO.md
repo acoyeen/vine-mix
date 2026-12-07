@@ -97,7 +97,7 @@ the mixer's arriving later. A capture probe measured this on 25 November 2026:
 the same sound appeared twice, about 169 ms apart, on one Windows 11 machine.
 See [ISSUE-063](KNOWN_ISSUES.md#issue-063) for the method and its limits.
 
-**Direct on a Listening output opens its device with exclusive WASAPI** (unreleased).
+**Direct on a Listening output opens its device with exclusive WASAPI** (from 0.6.3).
 The output then has no stream in Windows' shared playback mix, so other programs'
 captures cannot include it. Viewers and recordings receive the application's
 original playback only, without the mixer's processing or levels.

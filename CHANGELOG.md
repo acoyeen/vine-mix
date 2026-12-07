@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+- Keep a Listening output out of screen shares with **Direct**, and let updates download themselves with **Settings → Automatically download updates**.
+- The Denoiser always uses RNNoise. Nodes that used SpeexDSP open as RNNoise and keep their Mix.
+- Only the Rust application is built and distributed. Downloads for versions before 0.6 are retired; their release notes remain.
+- See the [0.6.3 release notes](docs/releases/0.6.3.md).
+
 ## 0.6.2
 
 - Standalone updates handle a launcher marked Read-only. Other replacement failures include the Windows error in the recovery record.
