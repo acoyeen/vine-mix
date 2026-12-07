@@ -27,6 +27,15 @@ function Get-PackageActivationComparableConfiguration($Configuration) {
                 $node | Add-Member -NotePropertyName $field.Name -NotePropertyValue $field.Value
             }
         }
+        # 0.6.3 removed SpeexDSP: its engine keeps only rnnoiseMix, reports
+        # algorithm "rnnoise" and drops suppressionDb. Compare older records in
+        # that form. A record without a valid Mix, or with other fields, stays
+        # detectable.
+        $denoiser = $node.PSObject.Properties['denoiser']
+        if ($denoiser -and $denoiser.Value -is [pscustomobject] -and (& $finiteNumber $denoiser.Value.rnnoiseMix 0 1)) {
+            $denoiser.Value.PSObject.Properties.Remove('suppressionDb')
+            if ($denoiser.Value.PSObject.Properties['algorithm']) { $denoiser.Value.algorithm = 'rnnoise' }
+        }
         $echo = $node.echo
         # Engine snapshots contain complete records. Do not repair partial or
         # malformed saved data, discard unknown fields, or hide a Time/Mix edit.

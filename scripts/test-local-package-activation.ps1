@@ -255,6 +255,24 @@ public static class PackageActivationMutexFixture {
         $normalized = Get-PackageActivationComparableConfiguration $custom | ConvertTo-Json -Depth 20 -Compress
         Check ($normalized -ceq $customJson -and $normalized -cne $defaultJson) ('A real creative setting change remains detectable: ' + $change.Record + '.' + $change.Field + '.')
     }
+    foreach ($algorithm in @('speex', 'rnnoise')) {
+        $old = Clone $explicitDefaults
+        $old.graph.nodes[0] | Add-Member -NotePropertyName denoiser -NotePropertyValue ([pscustomobject][ordered]@{suppressionDb=-30;algorithm=$algorithm;rnnoiseMix=.4})
+        $oldJson = $old | ConvertTo-Json -Depth 20 -Compress
+        $current = Clone $explicitDefaults
+        $current.graph.nodes[0] | Add-Member -NotePropertyName denoiser -NotePropertyValue ([pscustomobject][ordered]@{algorithm='rnnoise';rnnoiseMix=.4})
+        $normalized = Get-PackageActivationComparableConfiguration $old
+        Check ((ConvertTo-UiActivationCanonical $normalized) -ceq (ConvertTo-UiActivationCanonical (Get-PackageActivationComparableConfiguration $current))) ('A 0.6.2 ' + $algorithm + ' Denoiser record compares equal to the RNNoise record 0.6.3 reports.')
+        Check (($old | ConvertTo-Json -Depth 20 -Compress) -ceq $oldJson) 'Denoiser comparison leaves the original snapshot untouched.'
+        $current.graph.nodes[0].denoiser.rnnoiseMix = .5
+        Check ((ConvertTo-UiActivationCanonical $normalized) -cne (ConvertTo-UiActivationCanonical (Get-PackageActivationComparableConfiguration $current))) 'A different Denoiser Mix remains an activation mismatch.'
+    }
+    foreach ($value in @([pscustomobject]@{suppressionDb=-30;algorithm='speex'}, [pscustomobject]@{algorithm='speex';rnnoiseMix=2})) {
+        $odd = Clone $explicitDefaults
+        $odd.graph.nodes[0] | Add-Member -NotePropertyName denoiser -NotePropertyValue $value
+        $oddJson = $odd | ConvertTo-Json -Depth 20 -Compress
+        Check ((Get-PackageActivationComparableConfiguration $odd | ConvertTo-Json -Depth 20 -Compress) -ceq $oddJson) 'A Denoiser record without a valid Mix is compared as it is.'
+    }
     Check (($legacyConfiguration | ConvertTo-Json -Depth 20 -Compress) -ceq $legacyJson) 'Creative compatibility defaults never mutate the original old snapshot.'
     foreach ($kind in @('echo','mix')) {
         foreach ($mapping in @(@{Feedback=0;Repeats=1}, @{Feedback=.009999999;Repeats=1},
