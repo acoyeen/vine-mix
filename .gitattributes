@@ -6,5 +6,5 @@
 # Preserve upstream notices verbatim, including their original whitespace.
 licenses/** -text -whitespace
 # Preserve the embedded upstream notice and approved artwork bytes as published.
-desktop/VineMix.Desktop/Assets/Fonts/IBM-Plex-LICENSE.txt -text -whitespace
-desktop/VineMix.Desktop/Assets/Branding/wordmark.svg -text -whitespace
+crates/vinemix-ui/assets/fonts/IBM-Plex-LICENSE.txt -text -whitespace
+crates/vinemix-ui/assets/branding/wordmark.svg -text -whitespace

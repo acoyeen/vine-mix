@@ -1,8 +1,11 @@
 # Building and verifying VineMix 0.6
 
-VineMix 0.6 uses Rust for the Windows desktop, engine and Setup helper.
-The 0.5 C#/C++ sources remain the behavioural reference for parity tests
-and compatibility with installed updaters. The [rewrite plan](RUST_REWRITE_PLAN.md)
+VineMix 0.6 uses Rust for the Windows desktop, engine and Setup helper. Since
+0.6.3 the Rust application is the only one this repository builds. The retired
+0.5 C++ graph processor, kept in `crates/vinemix-oracle/reference/`, remains the
+behavioural reference for parity tests. The .NET projects in `dotnet/` sign
+update metadata and check that installed 0.5 updaters can hand over to the Rust
+application. The [rewrite plan](RUST_REWRITE_PLAN.md)
 records design intent and [known issues](KNOWN_ISSUES.md) records observed
 behaviour.
 
@@ -53,6 +56,16 @@ Facts that differ from older planning text:
 
   ```powershell
   .\scripts\fetch-reference-sources.ps1
+  ```
+
+- For Setup (not needed with `-SkipInstaller`): the pinned Inno Setup and the
+  verified driver archives listed in `installer\drivers.json`. The second
+  script caches the archives under `.tools` and also writes checked copies of
+  the driver packages to the directory you name:
+
+  ```powershell
+  .\scripts\bootstrap-installer-tools.ps1
+  .\scripts\prepare-installer-drivers.ps1 -DestinationDirectory "$env:TEMP\vinemix-drivers"
   ```
 
 The build target and the LLVM-MinGW directory name are pinned in
@@ -145,8 +158,8 @@ cover physical devices, an installed upgrade, listening tests or assistive
 technology; those remain open in the review tracker.
 
 Continuous integration runs the same script in the `rust` job of
-`.github\workflows\verify.yml`. The `verify` job in that workflow builds and
-tests the 0.5 application only.
+`.github\workflows\verify.yml`. That job also runs the .NET signing-core and
+0.5 update-worker tests and builds both desktop packages with `-SkipInstaller`.
 
 ## Release candidates
 

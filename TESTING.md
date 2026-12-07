@@ -38,8 +38,9 @@ record confirmed engine frame progress, and each final workspace matched
 the old worker's saved checkpoint by SHA-256. Separate attempts exercised
 the pre-install cancellation described in the release notes.
 
-The [0.5 qualification guide](docs/RELEASE_0.5.0_QUALIFICATION.md) and
-`scripts/verify-offline.ps1` cover the retained C#/C++ reference.
+The [0.5 qualification guide](docs/RELEASE_0.5.0_QUALIFICATION.md) records how
+the retired 0.5 C#/C++ application was qualified. Its sources and
+`verify-offline.ps1` are in Git history from 0.6.3 on.
 
 The previous testing document, including the settings-redirection
 investigation, is retained as a sanitized historical record in

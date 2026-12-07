@@ -1,6 +1,6 @@
 # VineMix Windows installer
 
-One Windows 11 x64 setup contains the self-contained VineMix app, its read-only
+One Windows 11 x64 setup contains the VineMix desktop and engine, its read-only
 setup helper and both complete original driver packages. It requires acceptance
 of [TERMS.txt](TERMS.txt); driver installation also requires consent to
 the vendor terms. This is the current free, non-commercial distribution. Future
@@ -8,35 +8,19 @@ monetisation and signing are separate release decisions.
 
 ## Build
 
-From PowerShell 7.3 or later:
+`scripts\build-rust-release.ps1` builds Setup together with the standalone
+executable; [the build guide](../docs/RUST_BUILD.md#release-candidates) covers
+its prerequisites and options. The setup compiler is pinned to Inno Setup 7.1.0,
+SHA-256 and its valid Pyrsys B.V. publisher signature
+(`scripts\bootstrap-installer-tools.ps1`). Its own documented portable mode
+avoids global tool installation, shortcuts and file associations. Official
+driver archives, full contents and reviewed signatures are pinned by
+[drivers.json](drivers.json) (`scripts\prepare-installer-drivers.ps1`); altered
+packages fail preparation. No build step installs or runs the audio drivers.
 
-```powershell
-.\scripts\build-installer.ps1
-```
-
-The application build uses the project's existing local build tools. The setup
-compiler is pinned to Inno Setup 7.1.0, SHA-256 and its valid Pyrsys B.V. publisher
-signature. Its own documented portable mode avoids global tool installation,
-shortcuts and file associations. Official driver archives, full contents and
-reviewed signatures are pinned by [drivers.json](drivers.json); altered packages
-fail preparation. No build step installs or runs the audio drivers.
-
-Outputs under `artifacts/installers/`:
-
-- `VineMix-0.5.0-beta-Setup-x64.exe` — the installer.
-- The `.exe.sha256` file — checksum.
-- The `.exe.json` file — source payload location, version, hash and driver pins.
-
-To package a separately staged app, use
-`-ApplicationPackageDirectory <directory>`. `-Offline` requires cached compiler
-and driver downloads; .NET/application dependencies must also already be cached.
-Use `-DriverCacheDirectory <physical-cache>` to reuse verified archives from
-another checkout. Driver preparation still rejects reparse points and verifies
-the pinned hashes, archive contents and vendor signatures.
-The script checks desktop/native source versions and the staged desktop version.
-Private staging and compiler evidence default to `%LOCALAPPDATA%\VineMix.BuildCache`;
-use a new `-StageDirectory` to choose another location outside the checkout.
-Only app/runtime files, required notices and selected user guides are included;
+The output directory receives `VineMix-<version>-Setup-x64.exe`, the standalone
+executable, a `.sha256` file for each and the build receipt. Only the desktop,
+engine, setup helper, required notices and the package README are included;
 development settings, research artifacts and build tools are excluded.
 
 ## Install and remove
@@ -76,7 +60,7 @@ owned startup value. It preserves saved data, unknown files and both drivers.
 Application-only unattended setup requires explicit terms acknowledgement:
 
 ```powershell
-.\VineMix-0.5.0-beta-Setup-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ACCEPTTERMS=1 /DRIVERS=none
+.\VineMix-<version>-Setup-x64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ACCEPTTERMS=1 /DRIVERS=none
 ```
 
 Selected drivers install in the order **VAC Lite, then VB-CABLE**. Setup explains
@@ -101,7 +85,8 @@ can defend against.
 .\scripts\verify-installer.ps1 -InstallerPath <setup.exe> -PackageDirectory <payload-folder>
 ```
 
-The payload path is recorded in the installer's JSON manifest. The verifier uses
+The payload is the `payload` folder in the release script's staging directory
+(by default under `%LOCALAPPDATA%\VineMix.BuildCache`). The verifier uses
 a new isolated target and a distinct test AppId, with `/TESTMODE=1`, no icons,
 no driver execution, no startup changes and no normal app launch. It checks:
 
@@ -123,7 +108,7 @@ no driver execution, no startup changes and no normal app launch. It checks:
 - The original mixer PIDs, executable hashes, saved JSON, startup values and
   shortcuts remain unchanged before and after.
 
-`VineMix.SetupHelper --self-test` covers detection and path policies with synthetic
+`VineMix.SetupHelper --self-test` (built from `crates/vinemix-setup-helper`) covers detection and path policies with synthetic
 fixtures. Real read-only detection supplements those tests. Archive preparation
 has tampering, missing-cache and unsafe-path tests. Full evidence is retained
 under `artifacts/` and summarised in [the verification report](../docs/INSTALLER_VERIFICATION.md).

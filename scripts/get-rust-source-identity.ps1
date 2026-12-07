@@ -24,7 +24,7 @@ $project = [IO.Path]::GetFullPath($Project).TrimEnd('\')
 $scope = @('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo', 'crates', 'tools', 'release.json', 'LICENSE',
     'ATTRIBUTION.md', 'THIRD_PARTY_NOTICES.md', 'licenses', 'installer', 'updates', 'scripts/build-rust-release.ps1',
     'scripts/rust-env.ps1', 'scripts/get-rust-source-identity.ps1', 'scripts/prepare-update-release.ps1',
-    'scripts/update-release-tools', 'desktop/VineMix.UpdateCore')
+    'scripts/update-release-tools', 'dotnet/VineMix.UpdateCore')
 
 function Invoke-SourceGit([string[]]$Arguments) {
     # File names are reported as UTF-8, unquoted, one per line.

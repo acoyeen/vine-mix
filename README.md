@@ -102,7 +102,7 @@ cargo build --locked --target $rust.target
 .\scripts\verify-rust.ps1 -Offline
 ```
 
-The C# and C++ sources remain as compatibility references for 0.5 updates and audio parity tests.
+The .NET projects in `dotnet/` sign releases and check that 0.5 installations can update. The parity tests compile the retired 0.5 C++ graph processor kept in `crates/vinemix-oracle/reference/`.
 
 VineMix is [MIT licensed](LICENSE). Forks are welcome; preserve its licence
 notice and third-party notices. Please also credit **“Based on VineMix by acoyeen”**

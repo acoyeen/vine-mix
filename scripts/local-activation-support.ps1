@@ -2,9 +2,10 @@
 # Dot-sourcing this file never starts a process or changes application data.
 function Initialize-ActivationShellLauncher {
     if ('VineMix.Desktop.ActivationShellLauncher' -as [type]) { return }
-    # Reuse the production launcher, including its session check, argument
-    # quoting and shell-parent attribute. Do not maintain a weaker second copy.
-    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\desktop\VineMix.Desktop\StandaloneLaunch.cs') -Raw
+    # The 0.5 desktop's launcher, kept unchanged with its session check,
+    # argument quoting and shell-parent attribute. Do not maintain a weaker
+    # second copy.
+    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'StandaloneLaunch.cs') -Raw
     $bridge = @'
 public static class ActivationShellLauncher {
     public static void Start(string executable, string[] arguments, string directory)

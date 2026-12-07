@@ -8,16 +8,17 @@ requests and never embeds a repository credential. Verify anonymous discovery wh
 the release service is accessible. This preparation tool itself does not upload,
 change visibility, install a candidate or restart the application/audio engine.
 
-Build Setup and standalone candidates from the same stable source snapshot and
-the authoritative `release.json`. Keep the existing installer `.exe.json` receipt
-and standalone directory `.build.json` receipt. Write concise UTF-8 release notes.
+Build Setup and standalone candidates together with `build-rust-release.ps1`
+from a clean checkout and the authoritative `release.json` (see
+[RUST_BUILD.md](RUST_BUILD.md)). Keep its `VineMix-<version>-build-receipt.json`.
+Write concise UTF-8 release notes.
 
-The native engine's textual Windows `FileVersion` must be the four-part
+Each executable's textual Windows `FileVersion` must be the four-part
 `numericVersion`, matching its fixed resource fields; `ProductVersion` retains
 the semantic release version. Already-shipped update workers parse that text.
-Build and qualification scripts enforce this contract on actual binaries through
-`assert-release-file-version.ps1`; regression fixtures run with
-`test-release-file-version.ps1`. A valid manifest/signature or matching `--version`
+`build-rust-release.ps1` and `verify-installer.ps1` (through
+`assert-release-file-version.ps1`) enforce this contract on actual binaries;
+regression fixtures run with `test-release-file-version.ps1`. A valid manifest/signature or matching `--version`
 output alone does not establish updater compatibility. See the
 [Beta 4 metadata defect](https://github.com/acoyeen/vine-mix/blob/272f0b78a3fb76b9e66a2807244b5a28044725b1/docs/UPDATE_INVESTIGATION_2026-10-24.md).
 
@@ -28,6 +29,7 @@ Use PowerShell 7.3 or later:
   -InstallerPath '<candidate>/VineMix-<version>-Setup-x64.exe' `
   -StandalonePath '<standalone>/VineMix-<version>-Standalone-x64.exe' `
   -PrivateKeyPath '<private signing directory>/updates-key.pem' `
+  -RustReceiptPath '<candidate>/VineMix-<version>-build-receipt.json' `
   -NotesPath '<private preparation directory>/release-notes.txt' `
   -OutputDirectory '<new release staging directory>'
 ```

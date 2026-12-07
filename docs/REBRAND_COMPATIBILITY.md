@@ -1,10 +1,11 @@
 # VineMix name compatibility
 
-The current application, native engine, desktop project, build targets and user
-documentation use **VineMix**. The development project, checkout folder and
-GitHub repository use **`vine-mix`**. C# projects, executable names and CMake
-identifiers use their language-appropriate forms, such as `VineMix.Desktop` and
-`VINEMIX_OFFLINE_TESTS`. The product website remains `vinemix.app`.
+The current application, engine, build targets and user documentation use
+**VineMix**. The development project, checkout folder and GitHub repository use
+**`vine-mix`**. C# projects, executable names and environment variables use
+their language-appropriate forms, such as `VineMix.UpdateCore`,
+`VineMix.Engine.exe` and `VINEMIX_REQUIRE_ORACLE`. The product website remains
+`vinemix.app`.
 
 The naming convention was consolidated on 26 October 2026. A local folder move
 can retain a temporary `audio-mixer` directory junction to `vine-mix` so existing

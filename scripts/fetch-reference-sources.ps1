@@ -5,9 +5,9 @@ Provides the pinned C/C++ reference sources the parity oracle
 
 .DESCRIPTION
 Windows PowerShell 5.1 compatible. The archive addresses and SHA-256 digests
-are read from CMakeLists.txt, the same pins the 0.5 native build uses, so
-there is one list to maintain. An archive already present in the archive
-directory is reused; a missing one is downloaded unless -Offline is given.
+below are the pins the 0.5 native build used. An archive already present in
+the archive directory is reused; a missing one is downloaded unless -Offline
+is given.
 Every archive is verified before anything is extracted.
 
 Each component is extracted to a temporary directory first. If the
@@ -34,22 +34,17 @@ $destination = [IO.Path]::GetFullPath($Destination)
 $archives = [IO.Path]::GetFullPath($ArchiveDirectory)
 $null = New-Item -ItemType Directory -Force -Path $destination, $archives
 
-# name in CMakeLists.txt -> archive file, a version marker its URL must carry,
-# and where each top-level entry of the archive belongs under the destination
-# (the layout crates\vinemix-oracle\build.rs reads).
+# Each pinned archive, its file name, and where each top-level entry of the
+# archive belongs under the destination (the layout
+# crates\vinemix-oracle\build.rs reads). Change a release here and in
+# build.rs together.
 $components = @(
-    @{ name = 'samplerate'; file = 'libsamplerate-0.2.2.tar.gz'; marker = '0.2.2'; place = @{ 'libsamplerate-0.2.2' = 'libsamplerate-0.2.2' }; sentinel = 'libsamplerate-0.2.2\src\samplerate.c' },
-    @{ name = 'json'; file = 'json-3.12.0.tar.xz'; marker = 'v3.12.0'; place = @{ 'json' = 'json-3.12.0\json' }; sentinel = 'json-3.12.0\json\include\nlohmann\json.hpp' },
-    @{ name = 'speexdsp'; file = 'speexdsp-1.2.1.tar.gz'; marker = '1.2.1'; place = @{ 'speexdsp-1.2.1' = 'speexdsp-1.2.1' }; sentinel = 'speexdsp-1.2.1\libspeexdsp\mdf.c' },
-    @{ name = 'rnnoise'; file = 'rnnoise-0.2.tar.gz'; marker = 'v0.2'; place = @{ 'rnnoise-0.2' = 'rnnoise-0.2' }; sentinel = 'rnnoise-0.2\src\denoise.c' },
-    @{ name = 'rnnoise_model'; file = 'rnnoise_data-0b50c45.tar.gz'; marker = '0b50c45'; place = @{ 'src' = 'src'; 'models' = 'models' }; sentinel = 'src\rnnoise_data.c' }
+    @{ name = 'samplerate'; file = 'libsamplerate-0.2.2.tar.gz'; url = 'https://github.com/libsndfile/libsamplerate/archive/refs/tags/0.2.2.tar.gz'; sha256 = '16e881487f184250deb4fcb60432d7556ab12cb58caea71ef23960aec6c0405a'; place = @{ 'libsamplerate-0.2.2' = 'libsamplerate-0.2.2' }; sentinel = 'libsamplerate-0.2.2\src\samplerate.c' },
+    @{ name = 'json'; file = 'json-3.12.0.tar.xz'; url = 'https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz'; sha256 = '42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa'; place = @{ 'json' = 'json-3.12.0\json' }; sentinel = 'json-3.12.0\json\include\nlohmann\json.hpp' },
+    @{ name = 'speexdsp'; file = 'speexdsp-1.2.1.tar.gz'; url = 'https://downloads.xiph.org/releases/speex/speexdsp-1.2.1.tar.gz'; sha256 = '8c777343e4a6399569c72abc38a95b24db56882c83dbdb6c6424a5f4aeb54d3d'; place = @{ 'speexdsp-1.2.1' = 'speexdsp-1.2.1' }; sentinel = 'speexdsp-1.2.1\libspeexdsp\mdf.c' },
+    @{ name = 'rnnoise'; file = 'rnnoise-0.2.tar.gz'; url = 'https://codeload.github.com/xiph/rnnoise/tar.gz/refs/tags/v0.2'; sha256 = 'e4a17eb1493b7551f9f7781d2acc67b8847d6ed7c4b64db0fd62c017021ae1ec'; place = @{ 'rnnoise-0.2' = 'rnnoise-0.2' }; sentinel = 'rnnoise-0.2\src\denoise.c' },
+    @{ name = 'rnnoise_model'; file = 'rnnoise_data-0b50c45.tar.gz'; url = 'https://media.xiph.org/rnnoise/models/rnnoise_data-0b50c45.tar.gz'; sha256 = '4ac81c5c0884ec4bd5907026aaae16209b7b76cd9d7f71af582094a2f98f4b43'; place = @{ 'src' = 'src'; 'models' = 'models' }; sentinel = 'src\rnnoise_data.c' }
 )
-
-$cmake = Get-Content -LiteralPath (Join-Path $project 'CMakeLists.txt') -Raw -Encoding UTF8
-$pins = @{}
-foreach ($match in [regex]::Matches($cmake, 'FetchContent_Declare\(\s*(\w+)\s+URL\s+(\S+)\s+URL_HASH\s+SHA256=([0-9a-fA-F]{64})')) {
-    $pins[$match.Groups[1].Value] = @{ url = $match.Groups[2].Value; sha256 = $match.Groups[3].Value.ToLowerInvariant() }
-}
 
 function Get-Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Get-TreeListing([string]$Root) {
@@ -88,11 +83,6 @@ function Expand-TarArchive([string]$Archive, [string]$Target) {
 
 $results = New-Object Collections.Generic.List[object]
 foreach ($component in $components) {
-    $pin = $pins[$component.name]
-    if (-not $pin) { throw ('CMakeLists.txt no longer declares ' + $component.name + '.') }
-    if (-not $pin.url.Contains($component.marker)) {
-        throw ('CMakeLists.txt pins a different ' + $component.name + ' release than this script and crates\vinemix-oracle\build.rs expect (' + $component.marker + '). Update all three together.')
-    }
     $archive = Join-Path $archives $component.file
     $downloaded = $false
     if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
@@ -100,10 +90,10 @@ foreach ($component in $components) {
         Write-Host ('Downloading ' + $component.file)
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $progress = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
-        try { Invoke-WebRequest -UseBasicParsing -Uri $pin.url -OutFile $archive } finally { $ProgressPreference = $progress }
+        try { Invoke-WebRequest -UseBasicParsing -Uri $component.url -OutFile $archive } finally { $ProgressPreference = $progress }
         $downloaded = $true
     }
-    if ((Get-Sha256 $archive) -cne $pin.sha256) {
+    if ((Get-Sha256 $archive) -cne $component.sha256) {
         throw ('Checksum mismatch for ' + $component.file + '. It was left in place for inspection; delete it and obtain it again from the pinned address.')
     }
     $temporary = Join-Path $destination ('.extract-' + [guid]::NewGuid().ToString('N'))
@@ -130,7 +120,7 @@ foreach ($component in $components) {
     if (-not (Test-Path -LiteralPath (Join-Path $destination $component.sentinel) -PathType Leaf)) {
         throw ('The extracted ' + $component.name + ' sources lack ' + $component.sentinel + '.')
     }
-    $results.Add([pscustomobject]@{ component = $component.name; archive = $component.file; sha256 = $pin.sha256; downloaded = $downloaded; result = $action })
+    $results.Add([pscustomobject]@{ component = $component.name; archive = $component.file; sha256 = $component.sha256; downloaded = $downloaded; result = $action })
 }
 $results
 Write-Host 'Reference sources for the parity oracle are in place and match their pinned archives.'

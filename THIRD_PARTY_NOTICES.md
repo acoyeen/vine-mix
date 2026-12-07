@@ -27,8 +27,7 @@ virtual audio drivers are not included in the application package.
 
 IBM Plex is unmodified; only the local filenames differ from upstream.
 Copyright © 2017 IBM Corp., with Reserved Font Name "Plex". Sans is used for
-interface text and Mono for numerical values and shortcuts. Inter is also
-unmodified. Copyright (c) 2016 The Inter Project Authors. Both families are
+interface text and Mono for numerical values and shortcuts. The fonts are
 embedded in the desktop application; they are not installed system-wide. Their
 OFL terms remain attached to the fonts and do not change the licence of the
 application source. The forest-green split VM symbol is VineMix's application

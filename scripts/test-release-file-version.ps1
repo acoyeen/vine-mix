@@ -16,8 +16,37 @@ $previousPath = $env:PATH
 try {
     $env:PATH = $compilerDirectory + ';' + $previousPath
     $version = '1.2.3-beta.4'; $numeric = '1.2.3.5'
-    $template = Get-Content -LiteralPath (Join-Path $project 'native\src\version.rc.in') -Raw
-    $resource = $template.Replace('@VINEMIX_RESOURCE_VERSION@', '1,2,3,5').Replace('@VINEMIX_NUMERIC_VERSION@', $numeric).Replace('@VINEMIX_VERSION@', $version)
+    # The version resource tools\winres.rs compiles into every Rust executable,
+    # with this test's versions. Keep the two layouts in step.
+    $resource = @"
+1 VERSIONINFO
+ FILEVERSION 1,2,3,5
+ PRODUCTVERSION 1,2,3,5
+ FILEFLAGSMASK 0x3f
+ FILEFLAGS 0x2
+ FILEOS 0x40004
+ FILETYPE 0x1
+ FILESUBTYPE 0x0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "CompanyName", "VineMix\0"
+   VALUE "FileDescription", "VineMix file-version fixture\0"
+   VALUE "FileVersion", "$numeric\0"
+   VALUE "InternalName", "fixture\0"
+   VALUE "OriginalFilename", "fixture.exe\0"
+   VALUE "ProductName", "VineMix\0"
+   VALUE "ProductVersion", "$version\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
+"@
     $main = Join-Path $fixture 'inert.c'
     [IO.File]::WriteAllText($main, 'int main(void) { return 0; }')
     function Build-Fixture([string]$name, [string]$text) {
@@ -40,9 +69,9 @@ try {
     & $gate -Path $valid -Version $version -NumericVersion $numeric
     $legacyParsed = $null
     if (-not [Version]::TryParse([Diagnostics.FileVersionInfo]::GetVersionInfo($valid).FileVersion, [ref]$legacyParsed) -or $legacyParsed -ne [Version]$numeric) {
-        throw 'The native template must also pass the numeric string comparison used by released updaters.'
+        throw 'The resource layout must also pass the numeric string comparison used by released updaters.'
     }
-    $checks.Add('The actual native resource template produces numeric FileVersion text and fixed fields accepted by released updaters, while ProductVersion retains semver.')
+    $checks.Add('The Rust executables'' resource layout produces numeric FileVersion text and fixed fields accepted by released updaters, while ProductVersion retains semver.')
     $legacy = Build-Fixture 'legacy-semver-fileversion' ($resource.Replace('"FileVersion", "' + $numeric + '\0"', '"FileVersion", "' + $version + '\0"'))
     Reject-Fixture $legacy 'A legacy semver FileVersion string is rejected even when its fixed numeric resource is correct.'
     $wrongText = Build-Fixture 'wrong-fileversion-text' ($resource.Replace('"FileVersion", "' + $numeric + '\0"', '"FileVersion", "1.2.3.9\0"'))
@@ -51,9 +80,9 @@ try {
     Reject-Fixture $wrongFixed 'Incorrect fixed FileVersion fields are rejected independently of correct numeric text.'
     $wrongProduct = Build-Fixture 'wrong-productversion' ($resource.Replace('"ProductVersion", "' + $version + '\0"', '"ProductVersion", "1.2.3-beta.9\0"'))
     Reject-Fixture $wrongProduct 'A mismatched ProductVersion is rejected even when both FileVersion representations agree.'
-    $result = [ordered]@{passed=$true;checks=$checks.Count;scope='Compiled inert native PE fixtures only. Executables were inspected, never launched. No app, engine, installation, personal settings or release assets were changed.';results=@($checks)}
+    $result = [ordered]@{passed=$true;checks=$checks.Count;scope='Compiled inert PE fixtures only. Executables were inspected, never launched. No app, engine, installation, personal settings or release assets were changed.';results=@($checks)}
     if ($EvidencePath) { $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $EvidencePath -Encoding utf8 }
-    Write-Output ('PASS: ' + $checks.Count + ' native release file-version checks; inert PE metadata only.')
+    Write-Output ('PASS: ' + $checks.Count + ' release file-version checks; inert PE metadata only.')
 } finally {
     $env:PATH = $previousPath
     $resolved = [IO.Path]::GetFullPath($fixture)

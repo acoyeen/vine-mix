@@ -5,9 +5,7 @@ gate, every test suite against its expected counts, the C/C++ parity oracle
 and the update-record cross-check with the 0.5 serializer.
 
 .DESCRIPTION
-Windows PowerShell 5.1 and PowerShell 7 compatible. This is the Rust
-counterpart of verify-offline.ps1 (which qualifies the 0.5 .NET/native
-application and does not compile any Rust).
+Windows PowerShell 5.1 and PowerShell 7 compatible.
 
 A run qualifies only if nothing was skipped. Each test target runs on its own
 and must print exactly one result; its passed count is checked against
@@ -15,7 +13,8 @@ tools\rust-test-expectations.json, every ignored test must be accounted for
 there by name, and a suite that disappears or appears unlisted fails the run.
 Missing parity reference sources fail the build (VINEMIX_REQUIRE_ORACLE), and
 the two cross-language update tests run for real against records written by
-the 0.5 C# serializer.
+the 0.5 C# serializer (dotnet\VineMix.UpdateWorkerTests). A 0.5 installation
+that updates to the Rust app hands over through those records.
 
 The -Skip*/-Allow* switches exist for developer machines without the .NET SDK
 or the reference sources. A run that uses one is reported as a developer run,
@@ -183,7 +182,7 @@ try {
             $oldRoot = $env:DOTNET_ROOT
             try {
                 $env:DOTNET_ROOT = Split-Path -Parent ([IO.Path]::GetFullPath($DotnetPath))
-                $run = Invoke-RecordedProcess $DotnetPath @('build', (Join-Path $project 'desktop\VineMix.UpdateWorkerTests\VineMix.UpdateWorkerTests.csproj'), '-c', 'Release', '--nologo', '-v', 'q',
+                $run = Invoke-RecordedProcess $DotnetPath @('build', (Join-Path $project 'dotnet\VineMix.UpdateWorkerTests\VineMix.UpdateWorkerTests.csproj'), '-c', 'Release', '--nologo', '-v', 'q',
                     ('-p:VineMixBuildCacheRoot=' + (Join-Path $results 'interop\cache')), '-o', $binaries) $project
                 Save-Log 'interop\build.txt' $run
                 if ($run.ExitCode -ne 0) { throw 'The 0.5 update worker tests did not build.' }

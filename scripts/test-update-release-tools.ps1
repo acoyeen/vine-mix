@@ -18,7 +18,7 @@ $source = Join-Path $fixture 'source'; $private = Join-Path $fixture 'private'; 
 $null = New-Item -ItemType Directory -Path $source,$private,$candidate
 $checks = [Collections.Generic.List[string]]::new()
 $checks.Add('PowerShell preparation wrapper parses; exact UpdateCore signature roundtrip and tamper rejection pass.')
-$checks.Add('Actual native PE version fixtures reject semver FileVersion text, mismatched numeric text, fixed fields and product versions.')
+$checks.Add('PE version fixtures in the Rust resource layout reject semver FileVersion text, mismatched numeric text, fixed fields and product versions.')
 try {
     $version = '1.2.3-beta.2'; $numeric = '1.2.3.2'; $sourceHash = 'a' * 64; $head = 'b' * 40
     $fixtureProject = Join-Path $source 'Fixture.csproj'

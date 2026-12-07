@@ -617,25 +617,6 @@ quit VineMix and open the app with `--settings "<recovery-copy.json>"`, retainin
 the original settings. Start at
 login is optional and off by default.
 
-```powershell
-.\scripts\build.ps1 -NoBootstrap
-```
-
-While the personal mixer is running, build a separate candidate:
-
-```powershell
-.\scripts\build.ps1 -NoBootstrap -PackageDirectory "$PWD\artifacts\VineMix-Candidate"
-```
-
-The build refuses to overwrite a running controller or engine. Packages include
-the current guides and licences; historical screenshots and test fixtures stay local.
-
-Omit `-NoBootstrap` on a fresh checkout. Free project-local tooling consists of
-.NET 10, LLVM-MinGW and CMake. Pinned libsamplerate, nlohmann/json, SpeexDSP and
-RNNoise sources and the matching RNNoise model are fetched during native
-configuration. The build script compiles and packages; it
-does not run audio tests, install drivers or change Windows defaults.
-
 Developers can use **`--preview`** in the separate verification build for a silent
 interactive example. It opens no audio devices, starts no engine and saves no
 settings. Preview and render modes are excluded from the release executable.
@@ -697,17 +678,16 @@ later audible, hardware, latency and soak qualification. Building or opening the
 window does not establish those hardware acceptance criteria.
 Current implementation evidence is recorded in [NODE_VERIFICATION.md](NODE_VERIFICATION.md).
 
-Run `scripts/verify-offline.ps1` for the complete silent maintenance suite: synthetic
-audio, isolated settings, simulated endpoint inventory, private test pipes and
-detached WPF rendering. It does not use the personal engine or audio devices.
+Run `scripts/verify-rust.ps1` for the complete silent maintenance suite: the lint
+gate, every Rust test suite, the C/C++ parity comparisons and the 0.5
+update-record cross-check. It does not use the personal engine or audio devices.
 The [maintenance review](https://github.com/acoyeen/vine-mix/blob/272f0b78a3fb76b9e66a2807244b5a28044725b1/docs/MAINTENANCE_REVIEW.md) records fixes, measurements
 and the limits of those checks.
 
 The effect-quality audit corrected weak de-essing/plosive attenuation and
 excessive reverb wet gain, and added measured reduction feedback. See
 [de-esser measurements](EFFECTS_QUALITY_AUDIT.md) and
-[the other-effect review](EFFECTS_QUALITY_AUDIT.md). Run
-`scripts/verify-effect-quality.ps1` for the dedicated silent quality regressions.
+[the other-effect review](EFFECTS_QUALITY_AUDIT.md).
 
 The earlier uniform-zoom controller passed 583 detached checks (local historical report)
 and 50 renders with zero binding errors. They verify that controls, node

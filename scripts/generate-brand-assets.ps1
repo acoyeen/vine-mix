@@ -2,15 +2,15 @@
 param()
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationCore, WindowsBase
-$directory = Join-Path $PSScriptRoot '..\desktop\VineMix.Desktop\Assets\Branding'
+$directory = Join-Path $PSScriptRoot '..\crates\vinemix-ui\assets\branding'
 $null = New-Item -ItemType Directory -Path $directory -Force
-# Keep these two paths in sync with Controls/BrandMark.cs. Their long diagonals
+# Keep these two paths in sync with generate-rust-edition-icons.ps1. Their long diagonals
 # share a 45-degree angle; the two filled pieces remain separated at every size.
 $upper = 'M2,0 H21 Q22,0 23,1 L50,28 L77,1 Q78,0 79,0 H98 Q101,0 99,3 L52,50 Q50,52 48,50 L1,3 Q-1,0 2,0 Z'
 $lower = 'M3,24 Q3,21 5,23 L50,68 L95,23 Q97,21 97,24 V99 Q97,101 95,101 H81 Q79,101 79,99 V60 L52,87 Q50,89 48,87 L21,60 V99 Q21,101 19,101 H5 Q3,101 3,99 Z'
 $svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 104 106" fill="#FFFFFF"><path d="' + $upper + '"/><path d="' + $lower + '"/></svg>'
 [IO.File]::WriteAllText((Join-Path $directory 'mark.svg'), $svg, [Text.UTF8Encoding]::new($false))
-# Keep the outlined lettering and its named groups intact for the WPF renderer.
+# Keep the outlined lettering and its named groups intact for the in-app renderer.
 # One inherited ink also makes the exported SVG match the website's wordmark.
 $wordmarkPath = Join-Path $directory 'wordmark.svg'
 $wordmark = [Xml.XmlDocument]::new()
@@ -24,7 +24,7 @@ $frames = @()
 foreach ($size in @(16,20,24,32,40,48,64,128,256)) {
     $visual = [Windows.Media.DrawingVisual]::new()
     $drawing = $visual.RenderOpen()
-    # Match the in-app logo's normal ConsoleTextBrush soft white for Beta 6.
+    # Match the in-app logo's soft white.
     # Leave the canvas and the gap between the two pieces transparent.
     # Use 80% of the canvas height: slightly larger, with clear outer margins.
     $scale = $size*.80/102.0

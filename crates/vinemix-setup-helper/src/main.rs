@@ -1,4 +1,4 @@
-//! `VineMix.SetupHelper.exe` (`installer/VineMix.SetupHelper`): read-only
+//! `VineMix.SetupHelper.exe` (a port of the retired C# helper): read-only
 //! detection for Setup. It never installs or removes drivers, changes
 //! devices, terminates processes or changes settings; it writes only the
 //! requested INI report.

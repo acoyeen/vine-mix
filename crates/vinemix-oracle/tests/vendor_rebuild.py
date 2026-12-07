@@ -1,7 +1,7 @@
 """Check the actual oracle build script invalidates Cargo's incremental cache.
 
 Run with Python 3.11+ in the pinned Rust/LLVM-MinGW build environment. All
-edits are to a temporary copy of the native sources.
+edits are to a temporary copy of the reference sources.
 """
 
 import os
@@ -24,7 +24,7 @@ def check() -> None:
         original = root / "crates" / "vinemix-oracle"
         shutil.copy2(original / "build.rs", crate)
         shutil.copytree(original / "cpp", crate / "cpp")
-        shutil.copytree(root / "native", fixture / "native")
+        shutil.copytree(original / "reference", crate / "reference")
         shutil.copytree(root / "third_party" / "src", fixture / "third_party" / "src")
         shutil.copy2(root / "rust-toolchain.toml", fixture)
         (crate / "Cargo.toml").write_text(
@@ -36,7 +36,7 @@ def check() -> None:
             'fn main() { println!("{}", unsafe { am_fixture_revision() }); }\n',
             encoding="utf-8",
         )
-        vendor = fixture / "native" / "vendor" / "rnnoise_memory.c"
+        vendor = crate / "reference" / "vendor" / "rnnoise_memory.c"
         original_bytes = vendor.read_bytes()
         # Cargo's package fingerprints drive this test. Per-crate rustc
         # incremental caches only add disposable files and long Windows paths.

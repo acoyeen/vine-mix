@@ -29,7 +29,7 @@ Use stable issue IDs when adding evidence. A version beside a fix identifies the
 
 The expected result is that a limiter switched back on starts from no reduction unless the programme calls for it.
 
-The 0.5 engine does the same, line for line (`native/src/graph.cpp`), and the Rust processor is held to the same samples as that engine. The parity comparison now includes a Limiter bypass round trip (`crates/vinemix-oracle/tests/graph_parity.rs`, `live_edits_match_reference`) and it matches.
+The 0.5 engine does the same, line for line (`crates/vinemix-oracle/reference/src/graph.cpp`), and the Rust processor is held to the same samples as that engine. The parity comparison now includes a Limiter bypass round trip (`crates/vinemix-oracle/tests/graph_parity.rs`, `live_edits_match_reference`) and it matches.
 
 **Maintainer's decision needed.** Releasing the held gain once the bypass fade has finished would remove the dip and would take the Limiter out of the bit-exact comparison for that one transition. It has not been changed.
 

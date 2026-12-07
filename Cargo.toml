@@ -1,6 +1,5 @@
-# VineMix Rust workspace. See docs/RUST_REWRITE_PLAN.md.
-# The legacy C++ (native/) and C# (desktop/) trees remain the behavioural
-# oracle until each Rust crate has proven parity.
+# VineMix Rust workspace. See docs/RUST_BUILD.md. The retired 0.5 C++ graph
+# processor remains the behavioural oracle in crates/vinemix-oracle.
 [workspace]
 resolver = "3"
 members = [

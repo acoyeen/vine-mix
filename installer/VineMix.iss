@@ -1,5 +1,5 @@
 #ifndef PayloadDir
-  #error PayloadDir is required. Use scripts/build-installer.ps1.
+  #error PayloadDir is required. Use scripts/build-rust-release.ps1.
 #endif
 #ifndef AppVersion
   #error AppVersion is required.

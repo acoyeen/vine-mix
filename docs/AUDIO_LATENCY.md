@@ -80,15 +80,14 @@ Device path snapshots add `periodMs` (requested period, or the legacy default),
 Existing `queueMs` remains external ring occupancy. None is an acoustic latency
 measurement; resampler pending input also excludes filter history.
 
-`scripts/verify-offline.ps1` includes:
+`scripts/verify-rust.ps1` runs the Rust suites that replaced the 0.5 checks,
+including:
 
-- `SharedAudioTests`: fake COM clients exercise legal periods, unchanged formats,
-  fresh-client fallbacks, legacy drivers and runtime stability policy.
-- `AudioTimingTests`: production queue policy, capture reader and sinc resampler
-  under independently scheduled capture/mixer/playback clocks, multiple rates,
-  callback periods/phases, clock drift and recovery scenarios.
-- `MixClockTests`: deterministic deadline, catch-up, overload and resume checks.
-- Existing graph, denoiser, converter, lifecycle and detached desktop checks.
+- the mixer deadline, catch-up, overload and resume tests and the queue-budget
+  tests in `crates/vinemix-rt`;
+- the resampler, denoiser and graph comparisons against the 0.5 reference
+  (`crates/vinemix-oracle`);
+- the engine lifecycle and desktop suites.
 
 Offline checks open no real audio endpoints or personal settings. Physical
 microphone-to-headphone measurement, listening under load, hotplug and endurance

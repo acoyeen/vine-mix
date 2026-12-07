@@ -1,9 +1,15 @@
-//! Builds the 0.5 C/C++ DSP with the 0.5 release flags (-O3 -DNDEBUG, the
-//! same defines and per-file ISA options as CMakeLists.txt).
+//! Builds the 0.5 C/C++ DSP with the 0.5 release flags (-O3 -DNDEBUG, and the
+//! defines and per-file ISA options the 0.5 CMake build used).
 //!
-//! The reference sources are not in the repository; `scripts/fetch-reference-
-//! sources.ps1` provides them. Without them an ordinary build still succeeds
-//! and the comparisons report themselves as ignored (`tests/availability.rs`).
+//! `reference/` holds the unmodified 0.5 graph processor, the headers it
+//! includes and the 0.5 vendor allocation hooks: the only parts of the retired
+//! C++ engine the parity comparisons need. The 0.5 graph still links SpeexDSP,
+//! which only its retired Speex denoiser mode called.
+//!
+//! The third-party reference sources are not in the repository;
+//! `scripts/fetch-reference-sources.ps1` provides them. Without them an
+//! ordinary build still succeeds and the comparisons report themselves as
+//! ignored (`tests/availability.rs`).
 //! A qualification run sets `VINEMIX_REQUIRE_ORACLE=1`, which turns missing
 //! sources into a build failure so the comparisons can never be skipped
 //! unnoticed.
@@ -18,7 +24,7 @@ fn main() {
     let rnnoise = third.join("rnnoise-0.2");
     let json = third.join("json-3.12.0/json");
     let samplerate = third.join("libsamplerate-0.2.2");
-    let native = root.join("native");
+    let reference = Path::new("reference");
     println!("cargo::rerun-if-env-changed=VINEMIX_REQUIRE_ORACLE");
     let required = std::env::var_os("VINEMIX_REQUIRE_ORACLE").is_some_and(|value| !value.is_empty() && value != "0");
     for path in [&speex, &rnnoise, &json, &samplerate, &third.join("src/rnnoise_data.c")] {
@@ -31,9 +37,9 @@ fn main() {
         }
     }
     println!("cargo::rerun-if-changed=cpp");
-    println!("cargo::rerun-if-changed={}", native.join("src").display());
-    println!("cargo::rerun-if-changed={}", native.join("include").display());
-    println!("cargo::rerun-if-changed={}", native.join("vendor").display());
+    println!("cargo::rerun-if-changed={}", reference.join("src").display());
+    println!("cargo::rerun-if-changed={}", reference.join("include").display());
+    println!("cargo::rerun-if-changed={}", reference.join("vendor").display());
 
     let release = |build: &mut cc::Build| {
         build.opt_level(3).debug(false).define("NDEBUG", None).warnings(false);
@@ -45,13 +51,13 @@ fn main() {
     speex_build
         .include(speex.join("include"))
         .include(&libspeex)
-        .include(native.join("vendor"))
+        .include(reference.join("vendor"))
         .define("FLOATING_POINT", None)
         .define("USE_SMALLFT", None)
         .define("OS_SUPPORT_CUSTOM", None)
         .define("EXPORT", Some(""))
-        .file(native.join("vendor/speex_preprocess_bridge.c"))
-        .file(native.join("vendor/speex_memory.c"))
+        .file(reference.join("vendor/speex_preprocess_bridge.c"))
+        .file(reference.join("vendor/speex_memory.c"))
         .file(libspeex.join("fftwrap.c"))
         .file(libspeex.join("smallft.c"))
         .file(libspeex.join("filterbank.c"))
@@ -99,7 +105,7 @@ fn main() {
     avx.flag("-mavx2").flag("-mfma").file(src.join("x86/nnet_avx2.c")).compile("oracle_rnnoise_avx2");
     let mut memory = cc::Build::new();
     release(&mut memory);
-    memory.file(native.join("vendor/rnnoise_memory.c")).compile("oracle_rnnoise_memory");
+    memory.file(reference.join("vendor/rnnoise_memory.c")).compile("oracle_rnnoise_memory");
 
     // libsamplerate 0.2.2 sinc converters, as its own CMake build configures
     // them (all three sinc qualities enabled).
@@ -123,7 +129,7 @@ fn main() {
     cpp.cpp(true)
         .std("c++20")
         .cpp_link_stdlib("c++")
-        .include(native.join("include"))
+        .include(reference.join("include"))
         .include(json.join("include"))
         .include(speex.join("include"))
         .include(rnnoise.join("include"))
@@ -133,8 +139,8 @@ fn main() {
         .define("WIN32_LEAN_AND_MEAN", None)
         .define("_WIN32_WINNT", Some("0x0A00"))
         .define("WINVER", Some("0x0A00"))
-        .file(native.join("src/graph.cpp"))
-        .file(native.join("src/advanced_effects.cpp"))
+        .file(reference.join("src/graph.cpp"))
+        .file(reference.join("src/advanced_effects.cpp"))
         .file(Path::new("cpp/oracle.cpp"))
         .compile("oracle_graph");
     println!("cargo::rustc-cfg=oracle_available");

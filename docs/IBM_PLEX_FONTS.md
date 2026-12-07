@@ -7,7 +7,7 @@ pinned to commit
 Only the local filenames differ from upstream; the font binaries are unchanged.
 No system font installation is required.
 
-| Local asset in `desktop/VineMix.Desktop/Assets/Fonts/` | Upstream source at the pinned commit | WPF family / face | Weight | Font version |
+| Local asset in `crates/vinemix-ui/assets/fonts/` | Upstream source at the pinned commit | WPF family / face | Weight | Font version |
 | --- | --- | --- | --- | --- |
 | `IBM-Plex-Sans-Regular.ttf` | [IBMPlexSans-Regular.ttf](https://github.com/IBM/plex/blob/71f558992315a12ca1f06a2215d57962a1992162/packages/plex-sans/fonts/complete/ttf/IBMPlexSans-Regular.ttf) | IBM Plex Sans / Regular | 400 | 3.005 |
 | `IBM-Plex-Sans-Medium.ttf` | [IBMPlexSans-Medium.ttf](https://github.com/IBM/plex/blob/71f558992315a12ca1f06a2215d57962a1992162/packages/plex-sans/fonts/complete/ttf/IBMPlexSans-Medium.ttf) | IBM Plex Sans / Medium | 500 | 3.005 |

@@ -7,16 +7,16 @@ policy distinguishes required licence notices from requested visible credit.
 
 Use `vine-mix` for the repository and local checkout folder, and **VineMix** for
 the product name. Clone `https://github.com/acoyeen/vine-mix.git` into a folder
-named `vine-mix`. Keep C# project names such as `VineMix.Desktop` and CMake
-identifiers such as `VINEMIX_OFFLINE_TESTS` in their language-appropriate forms.
+named `vine-mix`. Keep C# project names such as `VineMix.UpdateCore` and
+environment variables such as `VINEMIX_REQUIRE_ORACLE` in their
+language-appropriate forms.
 See [name compatibility](docs/REBRAND_COMPATIBILITY.md) before changing legacy
 settings, process, clipboard or upgrade identifiers.
 
 Build on Windows 11 x64 with the pinned Rust toolchain described in
 [the build guide](docs/RUST_BUILD.md). Run `scripts/verify-rust.ps1` for
-Rust changes. The retained C#/C++ 0.5 reference has its own
-`scripts/verify-offline.ps1` checks. [TESTING.md](TESTING.md) explains how
-to qualify the Windows packages and in-place update.
+Rust changes. [TESTING.md](TESTING.md) explains how to qualify the Windows
+packages and in-place update.
 
 Keep changes focused. Preserve saved-graph compatibility, current-user pipe
 access, bounded audio queues and the rule that the audio callback does not

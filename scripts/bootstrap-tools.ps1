@@ -33,9 +33,4 @@ if (-not (Test-Path -LiteralPath (Join-Path $llvmRoot 'bin\clang++.exe'))) {
     $llvmArchive = Get-ToolArchive -Url 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261006/llvm-mingw-20261006-ucrt-x86_64.zip' -Name 'llvm-mingw-20261006-ucrt-x86_64.zip' -Sha256 '317492c456aa27ee607a5919f1d2d38dcdc1112516a24d0bf4b00d078f52d17a'
     Expand-Archive -LiteralPath $llvmArchive -DestinationPath $toolsRoot -Force
 }
-$cmakeRoot = Join-Path $toolsRoot 'cmake-4.4.4-windows-x86_64'
-if (-not (Test-Path -LiteralPath (Join-Path $cmakeRoot 'bin\cmake.exe'))) {
-    $cmakeArchive = Get-ToolArchive -Url 'https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-windows-x86_64.zip' -Name 'cmake-4.4.4-windows-x86_64.zip' -Sha256 'bace36e94b31c68ab6fa295f26dfa11219e0701cf7c94b0284a7d1cb13dac536'
-    Expand-Archive -LiteralPath $cmakeArchive -DestinationPath $toolsRoot -Force
-}
 Write-Host 'Local build tools are ready. No audio drivers or Windows audio settings were changed.'

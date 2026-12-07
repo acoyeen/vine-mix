@@ -16,7 +16,7 @@ describe the official product.
 Use **VineMix**, without a space, in product copy, accessibility text, release
 titles and documentation. Use `vine-mix` for the repository, Codex project and
 checkout folder. Language-specific names retain their normal syntax, including
-`VineMix.Desktop` and `VINEMIX_*`. The website remains `vinemix.app`.
+`VineMix.UpdateCore` and `VINEMIX_*`. The website remains `vinemix.app`.
 [Compatibility identifiers](REBRAND_COMPATIBILITY.md) and historical evidence
 retain their original spelling where it is required for accuracy.
 
@@ -52,11 +52,11 @@ accessible name expose the current connection status. Warnings occupy the left
 half; saved status, Settings and window actions occupy the right without shifting
 the central mark.
 
-- [Scalable transparent mark](../desktop/VineMix.Desktop/Assets/Branding/mark.svg)
-- [Scalable transparent wide logo](../desktop/VineMix.Desktop/Assets/Branding/wordmark.svg)
-- [Application icon](../desktop/VineMix.Desktop/Assets/Branding/app.ico)
-- [Tray icon](../desktop/VineMix.Desktop/Assets/Branding/tray.ico)
-- [256px icon preview](../desktop/VineMix.Desktop/Assets/Branding/app.png)
+- [Scalable transparent mark](../crates/vinemix-ui/assets/branding/mark.svg)
+- [Scalable transparent wide logo](../crates/vinemix-ui/assets/branding/wordmark.svg)
+- [Application icon](../crates/vinemix-ui/assets/branding/app.ico)
+- [Tray icon](../crates/vinemix-ui/assets/branding/tray.ico)
+- [256px icon preview](../crates/vinemix-ui/assets/branding/app.png)
 
 Icons contain 16, 20, 24, 32, 40, 48, 64, 128 and 256px frames. Their backgrounds
 are transparent; both pieces use the in-app logo's soft white `#E8EBF2` in the
@@ -67,10 +67,10 @@ The mark uses 80% of the canvas height, up from 72%, making it about 11% larger
 while retaining clear transparent margins at every supplied size.
 Shortcuts, Setup and Installed apps inherit the packaged application icon.
 The portable SVG artwork is white. Recreate the standalone mark and icons with
-`scripts/generate-brand-assets.ps1`; keep its paths synchronized with the native
-vector in `Controls/BrandMark.cs`. The generator also normalizes the existing
-`wordmark.svg` to one ink without changing its custom lettering; it is drawn by
-`Controls/BrandWordmark.cs`.
+`scripts/generate-brand-assets.ps1`; keep its paths synchronized with
+`scripts/generate-rust-edition-icons.ps1`. The generator also normalizes the
+existing `wordmark.svg` to one ink without changing its custom lettering; the
+desktop draws it from `crates/vinemix-ui/src/ui/brand.rs`.
 
 ## Typography and colour
 
@@ -123,22 +123,19 @@ use the same application-wide ownership rules.
 
 ## Branding inventory
 
+Paths are under `crates/vinemix-ui/` unless stated. The inventory of the
+retired 0.5 WPF desktop is in this file's Git history.
+
 | Surface | Implementation point |
 | --- | --- |
-| Caption wide logo, website button and Windows title/icon | `MainWindow.xaml`, `MainWindow.cs`, `Controls/BrandWordmark.cs`, `Controls/BrandMark.cs` |
-| Executable/taskbar icon and product metadata | `VineMix.Desktop.csproj`, `Assets/Branding/` |
+| Caption wide logo and window title/icon | `src/ui/brand.rs`, `src/main.rs` |
+| Executable/taskbar icon and product metadata | `build.rs` with `tools/winres.rs`, `assets/branding/` |
 | Setup, Installed apps and default shortcuts | `installer/VineMix.iss`, application icon embedded in `VineMix.exe` |
-| Tray icon, menu font, tooltip and commands | `App.xaml.cs`, `TrayBranding.cs` |
-| Interface, detached menus and tooltips | `App.xaml` shared font/control styles |
-| Live palette and Windows high contrast | `Controls/ConsoleTheme.cs`, `Theme.xaml` |
-| Primary Add action and empty workspace | `GraphWorkspace.cs` |
-| Node labels, active Mono and detector readouts | `GraphNodeView.cs` |
-| Numerical entries | `NodeNumericEntry` style, `Controls/RotaryValueControl.cs` |
-| EQ and Voice Color drawn text | Shared inherited font in their drawing controls |
-| Search, Help, activity and context menus | Shared styles on the existing native views |
-| Settings help across rows and nested menus | `MenuHoverHelp.cs`, attached by `MainWindow.cs` |
+| Tray icon and commands | `src/tray.rs` |
+| Fonts and live palette | `src/ui/theme.rs`, `assets/fonts/` |
+| Node labels and readouts | `src/ui/node_view.rs` |
 | User-facing project copy and screenshots | README, user/node guides, issue template, `docs/images/` |
-| Credits and redistributable notices | `THIRD_PARTY_NOTICES.md`, `licenses/`, `scripts/build.ps1` |
+| Credits and redistributable notices | `THIRD_PARTY_NOTICES.md`, `licenses/`, `scripts/build-rust-release.ps1` |
 
 Beta 1 uses VineMix for executable, assembly, namespace, startup and process
 identity. Personal data is copied from the legacy AudioMixer location to
