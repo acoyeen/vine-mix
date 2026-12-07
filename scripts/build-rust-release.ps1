@@ -129,7 +129,9 @@ function Assert-BuildIdentity([string]$SmokeDirectory, [string]$Mode) {
     $reportedTime = $build.builtUtc
     if ($reportedTime -is [DateTime]) { $reportedTime = $reportedTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
     $display = $release.displayVersion
-    if ($DevelopmentBuild) { $display += ' · Development build' }
+    # The middle dot is spelled as a code point: Windows PowerShell reads this
+    # BOM-less script in the ANSI code page, so a literal would not match.
+    if ($DevelopmentBuild) { $display += ' ' + [char]0x00B7 + ' Development build' }
     if ($report.displayVersion -cne $display) { throw "$Mode desktop displays an unexpected build label." }
     if (-not $report.passed -or $report.mode -cne $Mode -or $report.version -cne $version -or $null -eq $build -or
         [string]$build.sourceRevision -cne $revision -or [string]$build.sourceSnapshotSha256 -cne $source.sourceSnapshotSha256 -or
