@@ -29,15 +29,8 @@ fn io(error: std::io::Error) -> String {
 
 pub fn legacy_directories() -> Vec<PathBuf> {
     let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return Vec::new() };
-    let mut candidates = vec![local.join("AudioMixer")];
-    if let Ok(entries) = std::fs::read_dir(local.join("Packages")) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("OpenAI.Codex_") {
-                candidates.push(entry.path().join("LocalCache").join("Local").join("AudioMixer"));
-            }
-        }
-    }
-    candidates.into_iter().filter(|c| has_workspace(c)).collect()
+    let candidate = local.join("AudioMixer");
+    if has_workspace(&candidate) { vec![candidate] } else { Vec::new() }
 }
 
 fn has_workspace(directory: &Path) -> bool {
